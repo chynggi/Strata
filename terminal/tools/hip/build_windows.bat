@@ -70,10 +70,12 @@ set "ROCM_PATH=%ROCM%"
 set "PATH=%ROCM%\bin;%ROCM%\lib\llvm\bin;%PATH%"
 
 rem ---- 3. configure + build (STRATA_PORTABLE: the CPU kernels for an AVX2 baseline, as in the NVIDIA zip)
+set "SRC_F=%SRC:\=/%"
 set "GGML="
 if defined STRATA_GGML_DIR set "GGML=-DSTRATA_GGML_DIR=%STRATA_GGML_DIR:\=/%"
 set "BUILD_SPLIT=ON"
 if "%STRATA_NO_SPLIT%"=="1" set "BUILD_SPLIT=OFF"
+call :check_cache "%BUILD_DIR%" "%SRC_F%/engine" || exit /b 1
 if not exist "%BUILD_DIR%\build.ninja" (
   cmake -G Ninja -S "%SRC%\engine" -B "%BUILD_DIR%" -DCMAKE_BUILD_TYPE=Release ^
     -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=%TESTS% ^
@@ -104,11 +106,13 @@ rem      fallback that starts on any PC) and strata-vision-hip.exe on the GPU (R
 set "VISION_ARGS="
 if not defined STRATA_VISION_HIP_ARCHS set "STRATA_VISION_HIP_ARCHS=%STRATA_HIP_ARCHS%"
 if not "%STRATA_NO_VISION%"=="1" (
+  call :check_cache "%SRC%\build-vision-cpu-win" "%SRC_F%/terminal/tools/vision" || exit /b 1
   if not exist "%SRC%\build-vision-cpu-win\build.ninja" (
     cmake -G Ninja -S "%SRC%\terminal\tools\vision" -B "%SRC%\build-vision-cpu-win" -DCMAKE_BUILD_TYPE=Release ^
       -DSTRATA_VISION_CUDA=OFF -DSTRATA_PORTABLE=ON -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl || exit /b 1
   )
   cmake --build "%SRC%\build-vision-cpu-win" --target strata-vision || exit /b 1
+  call :check_cache "%SRC%\build-vision-hip-win" "%SRC_F%/terminal/tools/vision" || exit /b 1
   if not exist "%SRC%\build-vision-hip-win\build.ninja" (
     cmake -G Ninja -S "%SRC%\terminal\tools\vision" -B "%SRC%\build-vision-hip-win" -DCMAKE_BUILD_TYPE=Release ^
       -DSTRATA_VISION_HIP=ON "-DSTRATA_VISION_HIP_ARCHS=%STRATA_VISION_HIP_ARCHS%" -DSTRATA_PORTABLE=ON ^
@@ -127,3 +131,14 @@ rem ---- 4. the zip: the programs, the ROCm DLLs they load (+ rocBLAS/hipBLASLt 
 echo.
 echo Done: %DIST_DIR%\strata-windows-x64-hip.zip
 endlocal
+exit /b 0
+
+:check_cache
+if not exist "%~1\CMakeCache.txt" exit /b 0
+findstr /i /l /x /c:"CMAKE_HOME_DIRECTORY:INTERNAL=%~2" "%~1\CMakeCache.txt" >nul 2>nul
+if not errorlevel 1 exit /b 0
+echo Reconfiguring "%~1": cached source directory does not match "%~2"
+if exist "%~1\build.ninja" del /q "%~1\build.ninja" || exit /b 1
+del /q "%~1\CMakeCache.txt"
+if exist "%~1\CMakeCache.txt" exit /b 1
+exit /b 0

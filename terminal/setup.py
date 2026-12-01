@@ -5700,7 +5700,7 @@ def gfx1150_notes(gpu, ram) -> list[str]:
              "that pool and the expert cache is sized from the memory the OS can give back."]
     notes.append("  " + ("The engine is compiled here for gfx1150" if not WIN else
                          "Windows has no ready-made engine for gfx1150: build one with STRATA_HIP_ARCHS=gfx1150 "
-                         "tools\\hip\\build_windows.bat and start setup with --prebuilt dist\\")
+                         "terminal\\tools\\hip\\build_windows.bat and start setup with --prebuilt dist\\")
                  + " (experimental opt-in, STRATA_EXPERIMENTAL_GFX1150=1, unvalidated: docs/AMD_HIP.md).")
     if not WIN and gpu.get("shared_gb", 0) < 0.75 * ram - 1:
         notes.append(f"!the GPU can reach {gpu.get('shared_gb', 0):.0f} GB of shared memory (the GTT pool; the kernel's "
@@ -6357,7 +6357,7 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
             why = (f"it is built for {', '.join(arch_names(meta.get('archs'))) or 'other GPUs'} and has no gfx1151 code: your "
                    f"{gpu['name']} (Strix Halo) needs a ready-made engine from Strata 0.1.40 or newer, whose zip is "
                    "built for gfx1151 too.  Until then: the Linux guide docs/STRIX_HALO.md, or compile the engine "
-                   "here with tools\\hip\\build_windows.bat (its default list has gfx1151) and start setup with "
+                   "here with terminal\\tools\\hip\\build_windows.bat (its default list has gfx1151) and start setup with "
                    "--prebuilt <its dist folder>")
     if why:
         warn(f"the ready-made AMD engine at {base} cannot be used: {why}")
@@ -7804,7 +7804,10 @@ def source_hash(parts) -> str:
     for part in parts:
         top = ROOT if part.startswith("tools/") else engine_src()
         base = top / part
-        for f in [base] if base.is_file() else sorted(x for x in base.rglob("*") if x.is_file()):
+        for f in [base] if base.is_file() else sorted(
+            (x for x in base.rglob("*") if x.is_file()),
+            key=lambda x: x.relative_to(top).as_posix(),
+        ):
             h.update(f.relative_to(top).as_posix().encode() + b"\0" + f.read_bytes().replace(b"\r\n", b"\n"))
     return h.hexdigest()[:16]
 
@@ -11635,7 +11638,7 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
         eng = None if a.build else get_prebuilt_hip(a.prebuilt, gpu)
         if eng is None:
             fail("no ready-made AMD engine for this Strata version" + (" (--build)" if a.build else ""),
-                 "compiling it on Windows: tools\\hip\\build_windows.bat makes strata-windows-x64-hip.zip, then run "
+                 "compiling it on Windows: terminal\\tools\\hip\\build_windows.bat makes strata-windows-x64-hip.zip, then run "
                  "START-HERE.bat --backend hip --prebuilt <its dist folder> (docs/AMD_HIP.md)")
         gpu = hip_card(eng, gpu, amd)
         a.gpu = gpu["index"] if gpu["count"] > 1 else a.gpu

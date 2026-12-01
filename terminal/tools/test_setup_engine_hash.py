@@ -370,6 +370,27 @@ class Wiring(unittest.TestCase):
         self.assertIn("release_of(base)", body)
 
 
+class SourceHash(unittest.TestCase):
+    def test_sort_order_uses_case_sensitive_posix_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            files = {
+                "src/CMakeLists.txt": b"cmake\n",
+                "src/Sub/a.cpp": b"sub\n",
+                "src/alpha.cpp": b"alpha\n",
+                "src/bw_test.hip.cpp": b"hip\n",
+            }
+            expected = hashlib.sha256(setup.LLAMA_CPP_COMMIT.encode())
+            for rel, data in files.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                expected.update(rel.encode() + b"\0" + data)
+
+            with mock.patch.object(setup, "engine_src", return_value=root):
+                self.assertEqual(setup.source_hash(("src",)), expected.hexdigest()[:16])
+
+
 class contextlib_redirect:
     """stdout into a StringIO, without importing contextlib under a name setup.py also uses."""
 

@@ -73,5 +73,17 @@ class BatSourcePaths(unittest.TestCase):
         self.assertTrue((REPO / "engine" / "CMakeLists.txt").is_file())
 
 
+    def test_stale_cmake_cache_reconfigures(self):
+        text = read(SCRIPTS[0])
+        self.assertIn('call :check_cache "%BUILD_DIR%" "%SRC_F%/engine"', text)
+        for backend in ("cpu", "hip"):
+            self.assertIn(f'call :check_cache "%SRC%\\build-vision-{backend}-win" "%SRC_F%/terminal/tools/vision"', text)
+
+    def test_setup_prints_current_hip_bat_path(self):
+        setup_text = (ROOT / "setup.py").read_text(encoding="utf-8")
+        stale = re.findall(r'(?<!terminal\\\\)tools\\\\hip\\\\build_windows\.bat', setup_text)
+        self.assertEqual(stale, [])
+
+
 if __name__ == "__main__":
     unittest.main()
