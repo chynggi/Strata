@@ -1,4 +1,5 @@
 """Managed admission and handoff over Strata's actual HTTP endpoints."""
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import io
 import json
@@ -182,6 +183,17 @@ class ManagedServer(unittest.TestCase):
         self.assertTrue(self.status()["loaded"])
         conn.send(raw)
         self.assertIn(b"[DONE]", conn.getresponse().read())
+
+    def test_concurrent_public_unloads_do_not_wait_for_each_other(self):
+        self.prepare_open()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with self.svc.fifo:
+                callers = [pool.submit(self.request, "/v1/unload?wait=2", {}) for _ in range(2)]
+                self.wait_for(admitted=2)
+            results = [call.result(timeout=4) for call in callers]
+        self.assertEqual([code for code, _ in results], [200, 200])
+        self.assertCountEqual([body["status"] for _, body in results], ["unloaded", "not loaded"])
+        self.assertEqual(self.engine.closes, 1)
 
     def test_startup_from_managed_profile_with_missing_token(self):
         from serve import test_tool_format

@@ -4817,7 +4817,7 @@ class Service:
             row["outcome"] = outcome
         self.terminal_events.append(row)
 
-    def reserve_inference(self, *, bounded=True) -> bool | None:
+    def reserve_inference(self, *, bounded=True, unloading=False) -> bool | None:
         """Reserve one bounded HTTP inference call before response headers are written."""
         with self.status_lock:
             if self.draining:
@@ -4831,12 +4831,17 @@ class Service:
             self.admission_reserved += 1
             if self.dashboard:
                 self.dashboard.permit.active = True
+                self.dashboard.permit.unloading = unloading
+                if unloading:
+                    self.dashboard.unload_requests += 1
             return True
 
     def release_inference(self) -> None:
         with self.admission_changed:
             self.admission_reserved -= 1
             if self.dashboard:
+                if self.dashboard.permit.unloading:
+                    self.dashboard.unload_requests -= 1
                 self.dashboard.permit.active = False
             self.admission_changed.notify_all()
 
@@ -5948,8 +5953,9 @@ class Service:
         try:
             if self.dashboard:
                 with self.status_lock:
-                    own = int(bool(getattr(self.dashboard.permit, "active", False)))
-                    if self.admission_reserved > own or (idle_for is not None and not self.dashboard.accepting):
+                    # Unload callers share this FIFO. Only work that needs the model should keep them waiting.
+                    if self.admission_reserved > self.dashboard.unload_requests or (
+                            idle_for is not None and not self.dashboard.accepting):
                         return "busy"
             # A managed release must also wait out a child that closed its protocol pipe before exiting.
             if not self.engine.alive() and not graceful_release.get():
@@ -8796,7 +8802,11 @@ def make_handler(svc: Service):
             if not (inference or managed_control or (dashboard and path == "/v1/images/generations")):
                 return self._post_admitted(path)
             try:
-                reserved = svc.reserve_inference() if inference else svc.reserve_inference(bounded=False)
+                if inference:
+                    reserved = svc.reserve_inference()
+                else:
+                    reserved = svc.reserve_inference(bounded=False, unloading=path in (
+                        "/unload", "/v1/unload", "/api/models/unload"))
             except AdmissionClosed as exc:
                 error = {"type": "server_error", "code": "admission_closed", "message": str(exc)}
                 body = responses_error_body(str(exc), "server_error", code="admission_closed") \

@@ -42,6 +42,7 @@ class DashboardControl:
         self.pending = None
         self.release_id = None
         self.error = None
+        self.unload_requests = 0
         self.permit = threading.local()
         self.token_path = Path(os.environ.get("GPU_DASHBOARD_TOKEN_FILE", "C:/ProgramData/AI-Dashboard/control.token"))
 
