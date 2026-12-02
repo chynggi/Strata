@@ -71,6 +71,7 @@ from urllib.parse import parse_qs, urlsplit, unquote
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve.server_parts.dashboard_control import AdmissionClosed, DashboardControl, graceful_release, quit_and_wait
 from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, file split)
     anthropic_collect,
 )
@@ -3193,6 +3194,8 @@ class StrataEngine:
         EngineStuck when it still runs after all three."""
         if self.proc is None:
             return
+        if graceful_release.get():
+            quit_and_wait(self.proc, ENGINE_QUIT_WAIT_S)
         try:
             if self.proc.poll() is None:
                 try:
@@ -3797,10 +3800,18 @@ class Vision:
                   "tokens' from the reader's log with the report", flush=True)
 
     def close(self):
-        proc, self.proc = self.proc, None
+        proc = self.proc
         if proc is None:
             self.stopped = True
             return
+        if graceful_release.get():
+            quit_and_wait(proc, 10)
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    pipe.close()
+            self.proc, self.stopped = None, True
+            return
+        self.proc = None
         try:
             proc.stdin.write("QUIT\n")
             proc.stdin.flush()
@@ -4586,6 +4597,8 @@ class Service:
         # while a model is loading or a request is between MCP rounds; the engine's own slots remain unchanged.
         self.max_queue: int | None = None
         self.queue_timeout_s: float | None = None
+        self.dashboard_managed = False
+        self.dashboard = None
         self.admission_reserved = 0
         self.admission_rejected = 0
         self.queue_timeouts = 0
@@ -4804,21 +4817,27 @@ class Service:
             row["outcome"] = outcome
         self.terminal_events.append(row)
 
-    def reserve_inference(self) -> bool | None:
+    def reserve_inference(self, *, bounded=True) -> bool | None:
         """Reserve one bounded HTTP inference call before response headers are written."""
         with self.status_lock:
             if self.draining:
                 return None
-            limit = self.admission_limit()
+            if self.dashboard and not self.dashboard.accepting:
+                raise AdmissionClosed(self.dashboard.reason)
+            limit = self.admission_limit() if bounded else None
             if limit is not None and self.admission_reserved >= limit:
                 self.admission_rejected += 1
                 return False
             self.admission_reserved += 1
+            if self.dashboard:
+                self.dashboard.permit.active = True
             return True
 
     def release_inference(self) -> None:
         with self.admission_changed:
             self.admission_reserved -= 1
+            if self.dashboard:
+                self.dashboard.permit.active = False
             self.admission_changed.notify_all()
 
     def note_client_disconnect(self, cancel: threading.Event) -> None:
@@ -4854,23 +4873,26 @@ class Service:
         finally:
             self.fifo.release()
 
+    def _owned_calls(self) -> int:
+        return self.admission_reserved + int(bool(self.dashboard and self.dashboard.pending))
+
     def begin_drain(self) -> int:
         """Stop new inference admission and return the number of owned calls to drain."""
         with self.admission_changed:
             self.draining = True
             self.admission_changed.notify_all()
-            return self.admission_reserved
+            return self._owned_calls()
 
     def wait_for_drain(self, timeout: float) -> int:
         """Wait for reserved inference calls; return the number still in flight."""
         deadline = time.monotonic() + max(0.0, timeout)
         with self.admission_changed:
-            while self.admission_reserved:
+            while self._owned_calls():
                 left = deadline - time.monotonic()
                 if left <= 0:
                     break
                 self.admission_changed.wait(left)
-            return self.admission_reserved
+            return self._owned_calls()
 
     def cancel_owned_requests(self) -> int:
         """Cancel only requests admitted by this Service, never unrelated GPU work."""
@@ -5707,6 +5729,8 @@ class Service:
     def ensure_loaded(self):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
         the free-VRAM check.  The caller holds self.fifo."""
+        if self.dashboard:
+            self.dashboard.check_load()
         if self.loaded() and not self._vision_down():
             return
         hook_failed = None
@@ -5922,7 +5946,13 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
-            if not self.engine.alive():
+            if self.dashboard:
+                with self.status_lock:
+                    own = int(bool(getattr(self.dashboard.permit, "active", False)))
+                    if self.admission_reserved > own or (idle_for is not None and not self.dashboard.accepting):
+                        return "busy"
+            # A managed release must also wait out a child that closed its protocol pipe before exiting.
+            if not self.engine.alive() and not graceful_release.get():
                 self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
                 return "not loaded"
             with self.status_lock:
@@ -8028,6 +8058,8 @@ def body_limit() -> int:
 
 
 def make_handler(svc: Service):
+    dashboard = getattr(svc, "dashboard", None)
+
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
@@ -8321,8 +8353,21 @@ def make_handler(svc: Service):
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong telemetry key"}})
             return False
 
+        def _dashboard_authorized(self):
+            if not dashboard:
+                self._json(404, {"error": {"message": "not found"}})
+                return False
+            if not dashboard.authorized(self.client_address[0], self.headers.get("X-GPU-Dashboard-Token", "")):
+                self._json(403, {"error": {"message": "forbidden"}})
+                return False
+            return True
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if path == "/gpu-dashboard/status":
+                if self._dashboard_authorized():
+                    self._json(200, dashboard.status())
+                return
             if path.startswith("/v1/") and self._foreign_page(body=False):
                 return
             if path.startswith("/tool-media/"):
@@ -8728,12 +8773,56 @@ def make_handler(svc: Service):
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
 
         def _post(self):
+            path = self.path.split("?")[0].rstrip("/")
+            if path == "/gpu-dashboard/command":
+                if self._dashboard_authorized():
+                    try:
+                        command = json.loads(self._body())
+                    except (ValueError, UnicodeError):
+                        self._json(400, {"error": {"message": "invalid command"}})
+                        return
+                    self._json(*dashboard.command(command))
+                return
             if not self._authorized():
                 return
-            path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if path.startswith("/v1/") and self._foreign_page():
                 return
+            inference = path in ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+            managed_control = dashboard and (path.startswith("/slots/") or path in (
+                "/load", "/v1/load", "/api/models/load", "/v1/vram", "/unload", "/v1/unload", "/api/models/unload"))
+            if managed_control and not self._own_page("the GPU can be controlled"):
+                return
+            if not (inference or managed_control or (dashboard and path == "/v1/images/generations")):
+                return self._post_admitted(path)
+            try:
+                reserved = svc.reserve_inference() if inference else svc.reserve_inference(bounded=False)
+            except AdmissionClosed as exc:
+                error = {"type": "server_error", "code": "admission_closed", "message": str(exc)}
+                body = responses_error_body(str(exc), "server_error", code="admission_closed") \
+                    if path == "/v1/responses" else {"error": error}
+                self._json(503, body)
+                return
+            if reserved is None:
+                error = {"type": "server_error", "code": "server_draining",
+                         "message": "this instance is draining; retry against the next instance"}
+                body = responses_error_body(error["message"], "server_error", code=error["code"]) \
+                    if path == "/v1/responses" else {"error": error}
+                self._json(503, body, retry_after=1)
+                return
+            if not reserved:
+                error = {"type": "rate_limit_error", "code": "admission_full",
+                         "message": "the inference admission limit is full; retry later"}
+                body = responses_error_body(error["message"], "server_error", code=error["code"]) \
+                    if path == "/v1/responses" else {"error": error}
+                self._json(429, body, retry_after=1)
+                return
+            try:
+                self._post_admitted(path)
+            finally:
+                svc.release_inference()
+
+        def _post_admitted(self, path):
             if path == "/settings":
                 self._settings()
                 return
@@ -8774,24 +8863,7 @@ def make_handler(svc: Service):
                 except EngineStuck as e:                     # is a 503 with the reason, as on the request routes,
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})   # not a dropped connection
                 return
-            reserved = False
             try:
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
-                    reserved = svc.reserve_inference()
-                    if reserved is None:
-                        error = {"type": "server_error", "code": "server_draining",
-                                 "message": "this instance is draining; retry against the next instance"}
-                        body = responses_error_body(error["message"], "server_error", code=error["code"]) \
-                            if path == "/v1/responses" else {"error": error}
-                        self._json(503, body, retry_after=1)
-                        return
-                    if not reserved:
-                        error = {"type": "rate_limit_error", "code": "admission_full",
-                                 "message": "the inference admission limit is full; retry later"}
-                        body = responses_error_body(error["message"], "server_error", code=error["code"]) \
-                            if path == "/v1/responses" else {"error": error}
-                        self._json(429, body, retry_after=1)
-                        return
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
@@ -8949,8 +9021,6 @@ def make_handler(svc: Service):
                 self._json(500, responses_error_body(message, "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": message}})
             finally:
-                if reserved:
-                    svc.release_inference()
                 if self.held is not None:
                     self.held.close()                        # #38: the model is free to switch
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
@@ -9852,6 +9922,8 @@ def api_key_limits_of(value, slots: int):
 
 
 def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+    if svc.dashboard_managed and svc.dashboard is None:
+        svc.dashboard = DashboardControl(svc)
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
     svc.start_telemetry()
     httpd = Server((host, port), make_handler(svc))
@@ -10683,7 +10755,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[strata] sampling defaults from the config: {pretty}", flush=True)
-        lazy = a.lazy or cfg.get("lazy_load") is True
+        lazy = a.lazy or cfg.get("lazy_load") is True or cfg.get("dashboard_managed") is True
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
         if cfg.get("vision"):
@@ -10780,6 +10852,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    svc.dashboard_managed = cfg.get("dashboard_managed") is True
     svc.launch_attestation = launch_attestation
     svc.offline = a.offline
     svc.max_queue = max_queue
