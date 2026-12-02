@@ -5734,8 +5734,9 @@ class Service:
     def ensure_loaded(self):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
         the free-VRAM check.  The caller holds self.fifo."""
-        if self.dashboard:
-            self.dashboard.check_load()
+        dashboard = getattr(self, "dashboard", None)
+        if dashboard:
+            dashboard.check_load()
         if self.loaded() and not self._vision_down():
             return
         hook_failed = None

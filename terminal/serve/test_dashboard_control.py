@@ -33,6 +33,16 @@ class Encoder:
         self.resident = False
 
 
+class UnmanagedLoad(unittest.TestCase):
+    def test_existing_service_caller_can_restart_without_dashboard_state(self):
+        from serve.test_crash_loop_restart import DyingEngine, service
+        engine = DyingEngine("engine fault", fail_start=True)
+        legacy = service(engine)
+        with self.assertRaisesRegex(RuntimeError, "the engine did not start"):
+            legacy.ensure_loaded()
+        self.assertEqual(engine.restarts, 1)
+
+
 class ManagedServer(unittest.TestCase):
     request = test_lifecycle.Lifecycle.request
     reason = "현재 ComfyUI가 GPU를 사용 중입니다"
