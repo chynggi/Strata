@@ -126,6 +126,16 @@ class GgufDirShards(unittest.TestCase):
         self.assertEqual(self.shards(names + other), names)           # the one with the size in its name
         self.assertEqual(self.shards(other, model="Q2_0"), other)
 
+    def test_not_another_familys_shards_for_a_family_with_its_own_sizes(self):
+        # PolyStrata 853cba81d: Swift 1.5's IQ3_S shards in the folder are not another family's file (a family with sizes of its own,
+        # here the fork's Tiel Coder UD-IQ3_XXS): taking them failed later on that family's pinned SHA-256 table with a KeyError
+        swift = ["Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+                 "Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"]
+        tiel = "Tiel-Coder-35B-A3B-MTP-UD-IQ3_XXS.gguf"
+        self.assertEqual(self.shards(swift, "tiel", "UD-IQ3_XXS"), [tiel])
+        self.assertEqual(self.shards(swift + [tiel], "tiel", "UD-IQ3_XXS"), [tiel])
+        self.assertEqual(self.shards(swift, "swift", "IQ3_S"), swift)            # its own family still finds them
+
     def test_nothing_recognisable_keeps_the_published_names(self):
         want = ["Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
                 "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"]
