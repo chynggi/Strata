@@ -60,6 +60,7 @@ UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
 # Writing the QWEN3 pattern for `qwen35` looks right, round-trips perfectly, and is wrong: a combining mark
 # is `\p{M}`, so without it the mark gets swallowed into the following punctuation run and a token like `_j`
 # never forms.  It cost 3 strings out of 1875 and only `tokenize_oracle_check` could see it.
+
 QWEN35_PATTERN = (
     r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
@@ -106,6 +107,9 @@ DEEPSEEK3_SEQUENCE = (
     r"|\s+",
 )
 DEEPSEEK3_PATTERNS = DEEPSEEK3_SEQUENCE                 # upstream's name for it (serve/test_dsv41.py)
+# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") splits like the deepseek3 sequence; no other name is added here (a model whose pre-tokenizer
+# is another type is still refused with its name).
+DEEPSEEK3_PRES = ("hy_v4",)
 
 
 # Inkling-2-Mini pre-tokenizer: o200k regex before byte-level BPE with ignore_merges.
@@ -210,7 +214,7 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
-    if p.startswith("deepseek"):
+    if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
     if p in O200K_PRES:
         return "o200k"
@@ -232,6 +236,14 @@ class Tokenizer:
                                       "running it with the wrong rule would change what it reads." % (pre,))
         self.token_types = token_types
         self.special_ids = special_ids or {}
+        if pre == "hy_v4":
+            # Hy4-Flash packs and GGUF metadata keep fully qualified token-id keys; both entry points present the same EOS/BOS contract
+            # to the server (scoped to this family: every other model keeps the dict it was given).
+            self.special_ids = dict(self.special_ids)
+            for name in ("bos", "eos", "padding"):
+                value = self.special_ids.get(f"tokenizer.ggml.{name}_token_id")
+                if value is not None:
+                    self.special_ids.setdefault(name, int(value))
         self.ids = {t: i for i, t in enumerate(tokens)}
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
@@ -240,14 +252,20 @@ class Tokenizer:
         # naming a token that is not in the vocabulary, would make BPE silently produce different ids than the
         # model was trained with, so both are checked here rather than discovered as a bad answer later.
         self.ranks: dict[tuple[str, str], int] = {}
+        ids_get = self.ids.get
         for i, m in enumerate(merges):
             parts = m.split(" ")
             if len(parts) != 2:
                 raise ValueError("merge %d is not a pair: %r" % (i, m))
             # (a UTF-8 vocabulary's merges pass through pieces it does not keep, as llama.cpp accepts)
-            if not self.raw and (parts[0] not in self.ids or parts[1] not in self.ids):
+            p0, p1 = parts[0], parts[1]
+            i0 = ids_get(p0)
+            i1 = ids_get(p1)
+            if not self.raw and (i0 is None or i1 is None):
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
-            self.ranks[(parts[0], parts[1])] = i
+            p0 = self.tokens[i0] if i0 is not None else sys.intern(p0)
+            p1 = self.tokens[i1] if i1 is not None else sys.intern(p1)
+            self.ranks[(p0, p1)] = i
         kind = pre_tokenizer_kind(pre)
         self.pre_sequence = PRE_SEQUENCES.get(pre) or (DEEPSEEK3_SEQUENCE if kind == "deepseek3" else None)
         default_pattern = {"qwen2": QWEN2_PATTERN, "o200k": O200K_PATTERN}.get(kind, QWEN35_PATTERN)
@@ -438,6 +456,11 @@ class Tokenizer:
         return [s for s in parts if s is not None]
 
     PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
+    PIECE_CACHE_MAX_LEN = 256    # skip caching giant base64 / minified blobs
+
+    def clear_caches(self) -> None:
+        """Drop cached piece encodings when a model unloads."""
+        self._piece_ids.clear()
 
     def _encode_raw(self, text: str) -> list[int]:
         """_encode_plain for a vocabulary of UTF-8 pieces (see GEMMA4_PATTERN).  A piece here is a line, and a
@@ -504,7 +527,7 @@ class Tokenizer:
                         if i is None:
                             raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
                         got.append(i)
-                if len(cache) < self.PIECE_CACHE_MAX:
+                if len(piece) <= self.PIECE_CACHE_MAX_LEN and len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
         return out

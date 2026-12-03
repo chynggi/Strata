@@ -29,8 +29,7 @@ export function customGroupOf(baseFamily: string | undefined | null): CustomGrou
   if (!f) return undefined;
   if (f === 'hy4-flash') return 'hy4-flash';
   if (f === 'inkling-2-mini') return 'inkling-2-mini';
-  if (f === 'ornith-native') return 'ornith-native';
-  if (/qwen3[._-]?6|35b[-_]?a3b/.test(f)) return 'qwen3.6';
+  if (/ornith-native|qwen3[._-]?6|35b[-_]?a3b/.test(f)) return 'qwen3.6';   // fork: 'ornith' is PolyStrata's family
   if (['qwen', 'swift', 'coder', 'unsloth', 'gyro', 'nvfp4', 'qwen3.8'].includes(f)) return 'qwen3.8';
   return undefined;
 }
