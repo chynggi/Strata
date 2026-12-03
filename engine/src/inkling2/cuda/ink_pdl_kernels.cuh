@@ -106,7 +106,8 @@ inline void register_all() {
     if (rtx5090::draftpol_on()) {
         ADD(k_ink_sconv4_tree);
         ADD(k_ink_moe_reduce8_sconv_tree);
-        ADD(k_ink_flash_gqa_splitk);
+        ADD(k_ink_flash_gqa_splitk<false>);   // fork: the split-K kernel has an FP16-only KV instantiation too (a02f44589)
+        ADD(k_ink_flash_gqa_splitk<true>);
         ADD(k_ink_flash_gqa_merge);
         ADD(rtx5090::k_ink_attn_res_3x_fused_1cta<false>);
         ADD(rtx5090::k_ink_attn_res_3x_fused_1cta<true>);
