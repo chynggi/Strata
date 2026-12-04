@@ -123,6 +123,8 @@ O200K_PATTERN = (
     r"|\s+"
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
+# Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
+IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
 
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
@@ -397,7 +399,10 @@ class Tokenizer:
                     sp["tokenizer.ggml.eos_token_id"] = int(ids[eos])
             except Exception:
                 pass
-        return cls([str(x) for x in tokens], merges, [types.get(i, 1) for i in range(n)], pre, sp)
+        tk = cls([str(x) for x in tokens], merges, [types.get(i, 1) for i in range(n)], pre, sp)
+        if m.get("ignore_merges") is True:
+            tk.ignore_merges = True
+        return tk
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
