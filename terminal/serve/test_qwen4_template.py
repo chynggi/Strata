@@ -83,10 +83,10 @@ class Qwen4TemplateTests(unittest.TestCase):
                 self.assertIn(f"Reasoning effort is set to {level}.", p)
                 self.assertTrue(p.endswith("<|im_start|>assistant\n<think>"))
 
-        # Medium is rejected by the raw Jinja template, so ChatTemplate normalizes it to high
+        # Medium is rejected by the raw Jinja template; _qwen4_template_kwargs normalizes it to high
         with self.assertRaises(TemplateRequestError):
-            self.ct.template.render(messages=msgs, add_generation_prompt=True, reasoning_effort="medium")
-        med_prompt = self.ct.render(msgs, reasoning_effort="medium")
+            self.ct.render(msgs, reasoning_effort="medium")
+        med_prompt = self.ct.render(msgs, **_qwen4_template_kwargs({"reasoning_effort": "medium"}))
         self.assertIn("Reasoning effort is set to high.", med_prompt)
         self.assertTrue(med_prompt.endswith("<|im_start|>assistant\n<think>"))
 
@@ -100,13 +100,13 @@ class Qwen4TemplateTests(unittest.TestCase):
             {"enable_thinking": False, "reasoning_effort": "low"},
         ):
             with self.subTest(kw=kw):
-                p = self.ct.render(msgs, **kw)
+                p = self.ct.render(msgs, **_qwen4_template_kwargs(kw))
                 self.assertIn("Reasoning effort is set to off.", p)
                 self.assertTrue(p.endswith("<|im_start|>assistant\n<think></think>"))
 
         # Explicit conflict (enable_thinking=True + reasoning_effort="off") is preserved, not silently flipped
         with self.assertRaises(TemplateRequestError):
-            self.ct.render(msgs, enable_thinking=True, reasoning_effort="off")
+            self.ct.render(msgs, **_qwen4_template_kwargs({"enable_thinking": True, "reasoning_effort": "off"}))
         self.assertIs(_qwen4_template_kwargs({"enable_thinking": True, "reasoning_effort": "off"}).get("enable_thinking"), True)
 
         # _qwen4_thinking_enabled stays aligned with rendered <think> vs <think></think>
@@ -147,7 +147,7 @@ class Qwen4TemplateTests(unittest.TestCase):
         ):
             with self.subTest(api="openai", given=given):
                 msgs, tools, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": given})
-                p = self.ct.render(msgs, tools=tools, **kw)
+                p = self.ct.render(msgs, tools=tools, **_qwen4_template_kwargs(kw))
                 self.assertIn(f"Reasoning effort is set to {want_effort}.", p)
                 self.assertTrue(p.endswith(f"<|im_start|>assistant\n{want_tail}"))
 
@@ -156,13 +156,13 @@ class Qwen4TemplateTests(unittest.TestCase):
                 msgs = responses_mod.input_messages(rreq)
                 tools = responses_mod.request_tools(rreq)[0]
                 kw = responses_mod.template_kwargs(rreq, {})
-                p = self.ct.render(msgs, tools=tools, **kw)
+                p = self.ct.render(msgs, tools=tools, **_qwen4_template_kwargs(kw))
                 self.assertIn(f"Reasoning effort is set to {want_effort}.", p)
                 self.assertTrue(p.endswith(f"<|im_start|>assistant\n{want_tail}"))
 
             with self.subTest(api="anthropic", given=given):
                 msgs, tools, kw = anthropic_to_messages({"messages": [{"role": "user", "content": "hi"}], "output_config": {"effort": given}})
-                p = self.ct.render(msgs, tools=tools, **kw)
+                p = self.ct.render(msgs, tools=tools, **_qwen4_template_kwargs(kw))
                 self.assertIn(f"Reasoning effort is set to {want_effort}.", p)
                 self.assertTrue(p.endswith(f"<|im_start|>assistant\n{want_tail}"))
 

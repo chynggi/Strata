@@ -6644,11 +6644,11 @@ class Service:
             qkw = _qwen4_template_kwargs(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True))
             q_effort = qkw.get("reasoning_effort")
             if not self.effort_end or (not off and q_effort in (None, "", "high")):
-                return self.template.render(messages, tools=tools, **kwargs)
-            base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "thinking_mode")}
+                return self.template.render(messages, tools=tools, **qkw)
+            base = {k: v for k, v in qkw.items() if k not in ("reasoning_effort", "enable_thinking", "thinking_mode")}
             history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
-            full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
-            mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
+            full = self.template.render(messages, tools=tools, add_generation_prompt=True, **qkw)
+            mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **qkw)
             if not full.startswith(mine):
                 return full
             tail = "" if off else EFFORT_TURN.format(f"Reasoning effort is set to {q_effort}.")
@@ -7074,9 +7074,10 @@ class Service:
             off = not self._thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
             is_qwen4 = getattr(self.template, "_is_qwen4", False)
             if is_qwen4:
-                q_effort = _qwen4_template_kwargs(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True)).get("reasoning_effort")
-                kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "thinking_mode")}
-                      if self.effort_end and (off or q_effort not in (None, "", "high")) else dict(kwargs))
+                qkw = _qwen4_template_kwargs(kwargs, strict_effort=getattr(self.template, "_qwen4_strict_effort", True))
+                q_effort = qkw.get("reasoning_effort")
+                kw = ({k: v for k, v in qkw.items() if k not in ("reasoning_effort", "enable_thinking", "thinking_mode")}
+                      if self.effort_end and (off or q_effort not in (None, "", "high")) else dict(qkw))
             else:
                 kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
                       if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level

@@ -98,7 +98,6 @@ class ChatTemplate:
             kwargs = ling32_dialect.template_kwargs(kwargs)
         elif self._is_qwen4:
             messages = _qwen4_prepare_messages(messages)
-            kwargs = _qwen4_template_kwargs(kwargs, strict_effort=self._qwen4_strict_effort)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
