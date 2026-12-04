@@ -10356,9 +10356,11 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "before_load_ignore_failure": cfg.get("before_load_ignore_failure") is True,
         "before_load_strict": cfg.get("before_load_strict") is True,
         "memory_debug": bool(os.environ.get("STRATA_MEMORY_DEBUG")) or cfg.get("memory_debug") is True,
-        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families; the models on
-        # strata-poly have no "arch" and keep their own defaults
-        "model_arch": None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp",
+        # 0.1.45: the model card's sampling (MODEL_CARD_SAMPLING) for the Strata project's families and Qwen4 on
+        # strata-poly (which declares "arch": "qwen4exp"); other models on strata-poly have no "arch" and keep
+        # their own defaults
+        "model_arch": "qwen4exp" if cfg.get("arch") == "qwen4exp" else (
+            None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp"),
         "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
     }
 
@@ -11223,7 +11225,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         # the models on strata-poly have no "arch" and keep their own sampling defaults
-        svc.model_arch = None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp"
+        svc.model_arch = "qwen4exp" if cfg.get("arch") == "qwen4exp" else (
+            None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp")
         svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "hy4-flash" if svc.model_arch == "hy4-flash" else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
