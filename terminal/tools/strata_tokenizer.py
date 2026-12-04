@@ -205,7 +205,7 @@ PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name
                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN}
 PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
                  "laguna": LAGUNA_SEQUENCE}
-IGNORE_MERGES = ("glm4", "glm5", "lfm2")
+IGNORE_MERGES = ("glm4", "glm5", "lfm2", "qwen4")
 RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
 MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
 
@@ -219,6 +219,8 @@ def pre_tokenizer_kind(pre) -> str | None:
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p in ("qwen35", "qwen4"):
+        # llama.cpp maps "qwen4" to the same LLAMA_VOCAB_PRE_TYPE_QWEN35 rule as "qwen35" (src/llama-vocab.cpp,
+        # tokenizer_pre == "qwen4"); only ignore_merges differs, and Tokenizer sets that from `pre`.
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
