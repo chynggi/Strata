@@ -144,16 +144,20 @@ class UnknownPreTokenizerAtStart(unittest.TestCase):
         import io
         from serve import server
         with tempfile.TemporaryDirectory() as d:
-            t = self.pack(Path(d), "qwen4")
+            t = self.pack(Path(d), "unknown_future_pre")
             err = io.StringIO()
             with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
                 server.main(["--engine", "mock", "--tokenizer", str(t), "--port", "0"])
             self.assertEqual(cm.exception.code, 2)
-            self.assertIn("'qwen4'", err.getvalue())
+            self.assertIn("'unknown_future_pre'", err.getvalue())
             self.assertIn("so it isn't loaded", err.getvalue())
-            self.assertIn("Strata doesn't have yet ('qwen4')", err.getvalue())
+            self.assertIn("Strata doesn't have yet ('unknown_future_pre')", err.getvalue())
             self.assertIn("the model's tokenizer (", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
+
+    def test_qwen4_pre_is_supported(self):
+        from tools import strata_tokenizer
+        self.assertEqual(strata_tokenizer.pre_tokenizer_kind("qwen4"), "qwen35")
 
 
 class Golden(unittest.TestCase):

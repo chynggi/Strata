@@ -42,7 +42,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=["engine", "vision"])
     ap.add_argument("--dir", required=True)
-    ap.add_argument("--kind", choices=["strata", "poly", "hy4", "inkling2"], required=True)
+    ap.add_argument("--kind", choices=["strata", "poly", "hy4", "inkling2", "ling32", "q4_lite"], required=True)
     ap.add_argument("--arch", default="native")
     ap.add_argument("--nvcc", default="")
     ap.add_argument("--vision", choices=["cpu", "gpu"], default="cpu")
@@ -64,7 +64,7 @@ def main():
             dirs += [d for d in S.cuda_lib_dirs(13) if d not in dirs]      # pip's, for an encoder kept beside it
         meta.update({"source": "local", "version": S.source_version(), "archs": archs, "cuda_dirs": dirs,
                      "toolkit": 13, "src": S.source_hash(S.ENGINE_SOURCES)})
-        if a.kind in ("hy4", "inkling2"):
+        if a.kind in ("hy4", "inkling2", "ling32", "q4_lite"):
             from strata_control import shape_engine
 
             meta.update(backend="cuda", shape=a.kind, entrypoint=shape_engine.exe_name(a.kind))

@@ -108,11 +108,39 @@ bool hc_q8_inject_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8_INJECT"); return v && v[0] == '1'; }();
     return on;
 }
+bool blk_past_trunk(const std::string& name) {
+    if (name.rfind("blk.", 0) != 0) return false;
+    const long l = std::strtol(name.c_str() + 4, nullptr, 10);
+    return l >= core::kCompiledGeometry.n_layers;
+}
+bool split_fused_dense(const std::string& name, std::string& a, std::string& b) {
+    static const char* kSuffix = ".attn_qkv_gate.weight";
+    if (name.rfind("blk.", 0) != 0 || !name.ends_with(kSuffix)) return false;
+    const std::string prefix = name.substr(0, name.size() - std::strlen(kSuffix));
+    a = prefix + ".attn_qkv.weight";
+    b = prefix + ".attn_gate.weight";
+    return true;
+}
+bool split_fused_hc(const std::string& name, std::string& a, std::string& b) {
+    if (name.rfind("blk.", 0) != 0) return false;
+    for (const char* kind : {".hc_attn_", ".hc_ffn_"}) {
+        const std::string suf = std::string(kind) + "down_inject.weight";
+        if (name.ends_with(suf)) {
+            const std::string prefix = name.substr(0, name.size() - suf.size()) + kind;
+            a = prefix + "down.weight";
+            b = prefix + "inject.weight";
+            return true;
+        }
+    }
+    return false;
+}
 bool hc_q8_name(const std::string& name) {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
-    if (name.rfind("blk.", 0) != 0) return false;
+    if (name.rfind("blk.", 0) != 0 || blk_past_trunk(name)) return false;
     static const char* suffixes[] = {".hc_attn_down.weight", ".hc_attn_up.weight", ".hc_attn_inject.weight",
-                                     ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".hc_ffn_inject.weight"};
+                                     ".hc_attn_down_inject.weight",
+                                     ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".hc_ffn_inject.weight",
+                                     ".hc_ffn_down_inject.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
@@ -179,12 +207,12 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
 }
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
-    if (name.rfind("blk.", 0) != 0) return false;
+    if (name.rfind("blk.", 0) != 0 || blk_past_trunk(name)) return false;
     // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
     // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
-    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
         ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
         // Include the split MLA query and KV projection weights.
@@ -226,8 +254,15 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
-                    out.insert(tensor.name);
+                    tensor.shape.size() == 2) {
+                    std::string a, b;
+                    if (split_fused_dense(tensor.name, a, b)) {
+                        out.insert(a);
+                        out.insert(b);
+                    } else {
+                        out.insert(tensor.name);
+                    }
+                }
         }
         return true;
     } catch (const std::exception& error) {
@@ -258,19 +293,55 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 // STRATA_HC_Q8: `load` copies the GGUF's Q8_0 hyper-connection rows of its layers (and the final mixer's)
                 // to the card, one cudaMalloc each, and the pack's bf16 rows get a Q8_0 copy below: priced as `load` makes them
                 if (hc_q8_env() && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
-                    const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
-                    if ((tensor.type == 8 || f32_inject) && (!hc_q8_stage_local() || in_stage(tensor.name)) &&
-                        hc_seen.insert(tensor.name).second) {
-                        const auto found = table.table_.find(tensor.name);
-                        if (found != table.table_.end() && found->second.ne0 % 32 == 0 &&
-                            tensor.shape[0] == (uint64_t) found->second.ne0 && tensor.shape[1] == (uint64_t) found->second.ne1)
-                            total += alloc_bytes((uint64_t) found->second.ne0 / 32 * 34 * (uint64_t) found->second.ne1);
+                    std::string hc_a, hc_b;
+                    if (split_fused_hc(tensor.name, hc_a, hc_b)) {
+                        if (tensor.type == 8 && (!hc_q8_stage_local() || in_stage(tensor.name))) {
+                            const auto fa = table.table_.find(hc_a), fb = table.table_.find(hc_b);
+                            if (fa != table.table_.end() && fb != table.table_.end() && fa->second.ne0 % 32 == 0 &&
+                                tensor.shape[0] == (uint64_t) fa->second.ne0 && tensor.shape[0] == (uint64_t) fb->second.ne0 &&
+                                tensor.shape[1] == (uint64_t) (fa->second.ne1 + fb->second.ne1)) {
+                                if (hc_seen.insert(hc_a).second)
+                                    total += alloc_bytes((uint64_t) fa->second.ne0 / 32 * 34 * (uint64_t) fa->second.ne1);
+                                if (hc_q8_inject_env() && hc_seen.insert(hc_b).second)
+                                    total += alloc_bytes((uint64_t) fb->second.ne0 / 32 * 34 * (uint64_t) fb->second.ne1);
+                            }
+                        }
+                    } else {
+                        const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
+                        if ((tensor.type == 8 || f32_inject) && (!hc_q8_stage_local() || in_stage(tensor.name)) &&
+                            hc_seen.insert(tensor.name).second) {
+                            const auto found = table.table_.find(tensor.name);
+                            if (found != table.table_.end() && found->second.ne0 % 32 == 0 &&
+                                tensor.shape[0] == (uint64_t) found->second.ne0 && tensor.shape[1] == (uint64_t) found->second.ne1)
+                                total += alloc_bytes((uint64_t) found->second.ne0 / 32 * 34 * (uint64_t) found->second.ne1);
+                        }
                     }
                 }
                 if (!eligible(tensor, include_ple_key)) continue;
                 if (tensor.name.rfind("blk.", 0) == 0 && tensor.name.find("ple") == std::string::npos) {   // `load` takes the PLE key on every stage
                     const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                     if (l < lb || l >= le) continue;
+                }
+                std::string fused_a, fused_b;
+                if (split_fused_dense(tensor.name, fused_a, fused_b)) {
+                    if (!seen.insert(fused_a).second || !seen.insert(fused_b).second) continue;
+                    const auto fa = table.table_.find(fused_a), fb = table.table_.find(fused_b);
+                    if (fa == table.table_.end() || fb == table.table_.end()) {
+                        err = "native dense: tensor absent from canonical table: " + tensor.name;
+                        return false;
+                    }
+                    if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                    const auto &ra = fa->second, &rb = fb->second;
+                    if (!ra.quantized() || !rb.quantized() || tensor.shape.size() != 2 ||
+                        ra.ne0 <= 0 || ra.ne0 > INT_MAX || ra.ne1 <= 0 || ra.ne1 > INT_MAX ||
+                        rb.ne0 != ra.ne0 || rb.ne1 <= 0 || rb.ne1 > INT_MAX ||
+                        tensor.shape[0] != (uint64_t) ra.ne0 || tensor.shape[1] != (uint64_t) (ra.ne1 + rb.ne1)) {
+                        err = "native dense: incompatible matrix " + tensor.name;
+                        return false;
+                    }
+                    total += alloc_bytes(strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ra.ne0, (int) ra.ne1));
+                    total += alloc_bytes(strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) rb.ne0, (int) rb.ne1));
+                    continue;
                 }
                 if (!seen.insert(tensor.name).second) continue;
                 auto found = table.table_.find(tensor.name);
@@ -438,6 +509,81 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
+                std::string fused_a, fused_b;
+                if (split_fused_dense(tensor.name, fused_a, fused_b)) {
+                    if (!seen.insert(fused_a).second || !seen.insert(fused_b).second) {
+                        err = "native dense: duplicate tensor " + tensor.name; return false;
+                    }
+                    auto fa = table.table_.find(fused_a), fb = table.table_.find(fused_b);
+                    if (fa == table.table_.end() || fb == table.table_.end()) {
+                        err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
+                    }
+                    if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                    auto &ra = fa->second, &rb = fb->second;
+                    if (ra.native_data || rb.native_data) { err = "native dense: override already attached"; return false; }
+                    if (!ra.quantized() || !rb.quantized() || tensor.shape.size() != 2 ||
+                        ra.ne0 <= 0 || ra.ne0 > INT_MAX || ra.ne1 <= 0 || ra.ne1 > INT_MAX ||
+                        rb.ne0 != ra.ne0 || rb.ne1 <= 0 || rb.ne1 > INT_MAX ||
+                        tensor.shape[0] != (uint64_t) ra.ne0 || tensor.shape[1] != (uint64_t) (ra.ne1 + rb.ne1)) {
+                        err = "native dense: incompatible matrix " + tensor.name; return false;
+                    }
+                    const auto bytes_a = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ra.ne0, (int) ra.ne1);
+                    const auto bytes_b = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) rb.ne0, (int) rb.ne1);
+                    const uint8_t* base = (const uint8_t*) gguf.tensor_data(tensor);
+                    auto upload_slice = [&](const std::string& slice_name, WeightRef& sref, const uint8_t* src_ptr, uint64_t sbytes) -> bool {
+                        const bool do_inplace = tensor.type == 8 &&
+                                                strata::kernels::native_q8_0_inplace_enabled() &&
+                                                strata::kernels::native_q8_0_inplace_eligible((int) sref.ne0, (int) sref.ne1);
+                        void* allocation = nullptr;
+                        auto status = cudaMalloc(&allocation, sbytes);
+                        DevicePtr data(allocation);
+                        if (status == cudaSuccess) {
+                            if (do_inplace) {
+                                std::vector<uint8_t> host(sbytes);
+                                strata::kernels::native_q8_0_pack_host(src_ptr, host.data(), (int) sref.ne0, (int) sref.ne1);
+                                status = cudaMemcpy(data.get(), host.data(), sbytes, cudaMemcpyHostToDevice);
+                            } else {
+                                status = cudaMemcpy(data.get(), src_ptr, sbytes, cudaMemcpyHostToDevice);
+                            }
+                        }
+                        if (status != cudaSuccess) {
+                            err = "native dense upload " + slice_name + ": " + cudaGetErrorString(status); return false;
+                        }
+                        max_in = (std::max)(max_in, (int) sref.ne0);
+                        total += sbytes;
+                        allocated += alloc_bytes(sbytes);
+                        const int64_t layer = layer_of(slice_name);
+                        if (layer >= 0) {
+                            if (per_layer.size() <= (size_t) layer) per_layer.resize((size_t) layer + 1, 0);
+                            per_layer[(size_t) layer] += sbytes;
+                        }
+                        DevicePtr packed;
+                        if (!do_inplace && tensor.type == 8 &&
+                            strata::kernels::native_q8_0_packed_enabled() &&
+                            strata::kernels::native_q8_0_packed_eligible((int) sref.ne0, (int) sref.ne1)) {
+                            std::vector<uint8_t> host(sbytes);
+                            strata::kernels::native_q8_0_pack_host(src_ptr, host.data(), (int) sref.ne0, (int) sref.ne1);
+                            void* packed_allocation = nullptr;
+                            auto packed_status = cudaMalloc(&packed_allocation, sbytes);
+                            packed.reset(packed_allocation);
+                            if (packed_status == cudaSuccess)
+                                packed_status = cudaMemcpy(packed.get(), host.data(), sbytes, cudaMemcpyHostToDevice);
+                            if (packed_status != cudaSuccess) {
+                                err = "native dense packed upload " + slice_name + ": " + cudaGetErrorString(packed_status);
+                                return false;
+                            }
+                        }
+                        if (strata::core::manifest::enabled()) {
+                            strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, sbytes);
+                            if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, sbytes);
+                        }
+                        pending.push_back(Pending{&sref, (int) tensor.type, sbytes, std::move(data), std::move(packed), do_inplace});
+                        return true;
+                    };
+                    if (!upload_slice(fused_a, ra, base, bytes_a) || !upload_slice(fused_b, rb, base + bytes_a, bytes_b))
+                        return false;
+                    continue;
+                }
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
                 }
@@ -548,6 +694,37 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (hc_q8_stage_local() && (outside(tensor.name) || !in_range(tensor.name))) {
                         hc_q8_skipped_bytes += (uint64_t) tensor.shape[0] / 32 * 34 * (uint64_t) tensor.shape[1];
                         ++hc_q8_skipped;
+                        continue;
+                    }
+                    std::string hc_a, hc_b;
+                    if (split_fused_hc(tensor.name, hc_a, hc_b)) {
+                        if (tensor.type != 8) continue;
+                        auto fa = table.table_.find(hc_a), fb = table.table_.find(hc_b);
+                        if (fa == table.table_.end() || fb == table.table_.end()) continue;
+                        auto &ra = fa->second, &rb = fb->second;
+                        if (tensor.shape[0] != (uint64_t) ra.ne0 || tensor.shape[0] != (uint64_t) rb.ne0 ||
+                            tensor.shape[1] != (uint64_t) (ra.ne1 + rb.ne1) || ra.ne0 % 32 != 0) {
+                            err = "native dense (STRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
+                        }
+                        const uint64_t bytes_a = (uint64_t) ra.ne0 / 32 * 34 * (uint64_t) ra.ne1;
+                        const uint64_t bytes_b = (uint64_t) rb.ne0 / 32 * 34 * (uint64_t) rb.ne1;
+                        const uint8_t* base = (const uint8_t*) gguf.tensor_data(tensor);
+                        auto upload_hc = [&](const std::string& hname, WeightRef& href, const uint8_t* src_ptr, uint64_t hbytes) -> bool {
+                            if (href.hc_q8 != nullptr) return true;
+                            void* p = nullptr;
+                            if (cudaMalloc(&p, hbytes) != cudaSuccess ||
+                                cudaMemcpy(p, src_ptr, hbytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                                err = "native dense (STRATA_HC_Q8) upload " + hname; return false;
+                            }
+                            href.hc_q8 = p;
+                            weights_.push_back(p);
+                            hc_q8_bytes += hbytes;
+                            allocated += alloc_bytes(hbytes);
+                            strata::core::manifest::instance().tensors("dense_hc_q8_copy", "Q8_0", 1, hbytes);
+                            return true;
+                        };
+                        if (!upload_hc(hc_a, ra, base, bytes_a)) return false;
+                        if (hc_q8_inject_env() && !upload_hc(hc_b, rb, base + bytes_a, bytes_b)) return false;
                         continue;
                     }
                     auto found = table.table_.find(tensor.name);

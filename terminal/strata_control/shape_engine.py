@@ -162,8 +162,8 @@ def root(shape: str, components: Path | None = None) -> Path:
 
 
 def checkout_cuda_build(src: Path, shape: str, *, backend: str | None = None) -> tuple[Path, dict] | None:
-    """Find a local HY-4 or Inkling CUDA build beside the checkout's setup.py."""
-    if shape not in CUSTOM_SHAPES or not (src.parent / "engine" / "CMakeLists.txt").is_file():
+    """Find a local shape-engine CUDA build (HY-4, Inkling, Ling, or Qwen4 geometry like q4_lite) beside setup.py."""
+    if not (shape in CUSTOM_SHAPES or valid(shape)) or not (src.parent / "engine" / "CMakeLists.txt").is_file():
         return None
     folder = src / f"engine-{shape}"
     exe = folder / exe_name(shape)

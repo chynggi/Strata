@@ -916,6 +916,19 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    // llama.cpp #33626 (Qwen4-35B-A3B): in-file MTP blocks are counted in block_count and declared in
+    // nextn_predict_layers; subtract them so g.n_layers is the trunk layer count.
+    const int64_t block_count = g.n_layers;
+    if (const MetaValue* mtp = f.get(p + "nextn_predict_layers")) {
+        if (!mtp->is_num() || mtp->type == MetaType::F32 || mtp->type == MetaType::F64 || mtp->type == MetaType::BOOL)
+            return p + "nextn_predict_layers is not an integer";
+        const int64_t n_mtp = (int64_t) mtp->u;
+        if (n_mtp < 0 || n_mtp >= block_count)
+            return p + "nextn_predict_layers is not smaller than " + p + "block_count";
+        g.n_mtp_layers = n_mtp;
+        g.n_layers = block_count - n_mtp;
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -951,9 +964,11 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
 
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
-    // block) exactly on the full-attention layers.
+    // block) exactly on the full-attention layers.  Files with in-file MTP blocks carry one entry per block_count.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        if (v->type != MetaType::ARRAY ||
+            (v->count != (uint64_t) g.n_layers && v->count != (uint64_t) block_count) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's

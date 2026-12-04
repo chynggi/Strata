@@ -156,6 +156,7 @@ HF_REVISIONS.update({
     "mradermacher/Qwen3.8-Flash-Next-Uncensored-i1-GGUF": "27694ee82244cdac3539501330e9bbde98d5d8b8",  # 2026-08-29
     "mradermacher/Qwen3.8-Flash-Next-Uncensored-GGUF": "61f739cd47b26ba67764deb28c99c92501892e26",     # 2026-08-28
     "0bserverx/RVN-Qwen3.8-Flash-Next-Abliterated-Uncensored-GGUF": "75358160c1d7152de10e43611c5e0be25d8e4638",  # 2026-09-01
+    "unsloth/Qwen4-35B-A3B-GGUF": "85a51187d937d87d799be9a10fa30732ee31432c",                                    # 2026-12-04
 })
 
 
@@ -870,6 +871,16 @@ FAMILIES = {
               "tag": "nvfp4-", "name": "qwen3.8-flash-next-nvfp4", "ready": True,
               "mmproj_hf": hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"), "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
               "mmproj_sha256": (907543008, "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0")},
+    # Qwen4-35B-A3B (qwen4exp, geometry q4_lite: 40L, hidden 2048, 16:2 heads, 256 experts top-8, ff 512, hc_lr 256):
+    # runs on the q4_lite shape engine (strata compiled with -DSTRATA_GEOMETRY=q4_lite).
+    "qwen4": {"title": "Qwen4-35B-A3B", "by": "Qwen; Unsloth's 2- to 8-bit quantizations",
+              "about": "Qwen4 35B-A3B (1M context, vision, 256 experts top-8) on the q4_lite shape engine",
+              "hf": hf("unsloth/Qwen4-35B-A3B-GGUF") + "{q}/",
+              "file": "Qwen4-35B-A3B-{q}-0000{i}-of-00002.gguf", "shards": 2, "tag": "qwen4-",
+              "name": "qwen4-35b-a3b", "shape": "q4_lite", "mtp": False,
+              "sizes": ("UD-Q4_K_XL", "UD-Q3_K_XL", "UD-Q2_K_XL", "UD-IQ4_XS", "UD-IQ2_XS", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0"),
+              "mmproj_hf": hf("unsloth/Qwen4-35B-A3B-GGUF"), "mmproj": "mmproj-BF16.gguf",
+              "vision": True, "pack_args": ["--compat-bf16"]},
     # GLM 5.3 Flash: another architecture (llama.cpp's glm5-next), run by strata-poly from its one GGUF - no pack,
     # no image encoder.  "engine": its setup is poly_setup, not main()'s steps (docs/GLM.md).  "draft": the model's
     # draft block in the data folder, one for every size whose file has none (tools/glm_draft_fetch.py)
@@ -11631,14 +11642,17 @@ def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
 
 
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
-    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
+    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`, `ling32` -> `strata-ling32`, or a Qwen4 geometry like `q4_lite` -> `strata`) locally from `engine/` when `--build` is passed (#6588).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
-    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+    is_qwen4_geo = shape not in shape_engine.CUSTOM_SHAPES and shape_engine.valid(shape)
+    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE) and not is_qwen4_geo:
         return None
     src = engine_src()
     if not (src / "CMakeLists.txt").is_file():
         fail(f"cannot compile {shape} locally: engine source not found at {src}")
+    if is_qwen4_geo and not (src / "include" / "strata" / "core" / "geometries" / f"{shape}.hpp").is_file():
+        return None
     exe_name = shape_engine.exe_name(shape)
     out_dir = home() / f"engine-{shape}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -11650,7 +11664,14 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     cfg_cmd = [cmake, "-S", str(src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
     if ninja:
         cfg_cmd += ["-G", "Ninja"]
-    if shape == shape_engine.HY4_SHAPE:
+    if is_qwen4_geo:
+        cfg_cmd += [f"-DSTRATA_GEOMETRY={shape}", "-DSTRATA_BUILD_TESTS=OFF"]
+        if hip:
+            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+        else:
+            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+        target = "strata"
+    elif shape == shape_engine.HY4_SHAPE:
         cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
             cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
@@ -11700,7 +11721,7 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     llama = llama_cpp_if_here()
     from strata_control import shape_engine
     if getattr(a, "build", False) and not CONTROL:
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE) or shape_engine.valid(shape):
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
             if eng is not None:
                 exe_path = eng / shape_engine.exe_name(shape)
@@ -14513,7 +14534,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     special_families = {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES}
     ap.add_argument("--family", choices=list(FAMILIES) + list(special_families),
-                    help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
+                    help="qwen = Qwen3.8-Flash-Next, qwen4 = Qwen4-35B-A3B (q4_lite shape engine), swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), hy4-flash = Tencent Hy4-Flash (SQ-64 / SQ-96 / SQ-128), "
                          "ornith-native = native Ornith-1.5-35B-A3B, inkling-2-mini = Thinking Machines Inkling-2-Mini (SQ-20 / SQ-15 / SQ-10 / GSQ-RCO-IQ3_S / UD-Q4_K_XL), "
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "

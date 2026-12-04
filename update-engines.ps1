@@ -17,7 +17,7 @@ param(
     [switch]$Pull,
     [switch]$NoDeploy,
     [Parameter(ValueFromRemainingArguments = $true)]
-    [ValidateSet('strata', 'vision', 'poly', 'poly-vision', 'hy4', 'inkling')]
+    [ValidateSet('strata', 'vision', 'poly', 'poly-vision', 'hy4', 'inkling', 'q4-lite')]
     [string[]]$Steps
 )
 
@@ -32,7 +32,7 @@ $VisionCuda = if ($env:VISION_CUDA) { $env:VISION_CUDA } else { 'OFF' }
 $LlamaDir = if ($env:LLAMA_DIR) { $env:LLAMA_DIR } else { Join-Path $Root 'third_party\llama.cpp' }
 $VisionLlamaDir = if ($env:VISION_LLAMA_DIR) { $env:VISION_LLAMA_DIR } else { Join-Path $Root 'third_party\llama.cpp-69f201a' }
 $VisionSrc = Join-Path $Root 'terminal\tools\vision'   # 0.2.16 이후 레이아웃: 루트에는 tools/vision 이 없다
-if (-not $Steps -or $Steps.Count -eq 0) { $Steps = @('strata', 'vision', 'poly', 'poly-vision', 'hy4', 'inkling') }
+if (-not $Steps -or $Steps.Count -eq 0) { $Steps = @('strata', 'vision', 'poly', 'poly-vision', 'hy4', 'inkling', 'q4-lite') }
 
 $Results = New-Object System.Collections.Generic.List[string]
 function Banner($t) { Write-Host "`n==== $t ====" -ForegroundColor Cyan }
@@ -80,14 +80,36 @@ function Enable-Venv {
     foreach ($v in '.venv-build', '.venv') {
         $s = Join-Path $Root "$v\Scripts"
         if ((Test-Path "$s\cmake.exe") -and (Test-Path "$s\ninja.exe")) {
-            Banner "venv 활성화: $v"
-            $env:VIRTUAL_ENV = Join-Path $Root $v      # Activate.ps1 과 같은 효과 (실행 정책 영향 없음)
-            $env:PATH = "$s;$env:PATH"
-            Write-Host "  cmake: $((Get-Command cmake.exe).Source)   ninja: $((Get-Command ninja.exe).Source)"
-            return
+            & "$s\cmake.exe" --version *> $null
+            if ($LASTEXITCODE -eq 0) {
+                Banner "venv 활성화: $v"
+                $env:VIRTUAL_ENV = Join-Path $Root $v      # Activate.ps1 과 같은 효과 (실행 정책 영향 없음)
+                $env:PATH = "$s;$env:PATH"
+                Write-Host "  cmake: $((Get-Command cmake.exe).Source)   ninja: $((Get-Command ninja.exe).Source)"
+                return
+            }
         }
     }
-    Fail '.venv-build / .venv 에 cmake.exe + ninja.exe 가 없습니다 (pip install cmake ninja)'
+    $vsCmake = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe",
+                             "$env:ProgramFiles\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName | Select-Object -Last 1
+    $vsNinja = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
+                             "$env:ProgramFiles\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe" -ErrorAction SilentlyContinue |
+        Sort-Object FullName | Select-Object -Last 1
+    if ($vsCmake -and $vsNinja) {
+        Banner "Visual Studio cmake/ninja 사용"
+        $env:PATH = "$($vsCmake.DirectoryName);$($vsNinja.DirectoryName);$env:PATH"
+        Write-Host "  cmake: $($vsCmake.FullName)   ninja: $($vsNinja.FullName)"
+        return
+    }
+    $cm = Get-Command cmake.exe -ErrorAction SilentlyContinue
+    $nj = Get-Command ninja.exe -ErrorAction SilentlyContinue
+    if ($cm -and $nj) {
+        Banner "시스템 cmake/ninja 사용"
+        Write-Host "  cmake: $($cm.Source)   ninja: $($nj.Source)"
+        return
+    }
+    Fail '.venv-build / .venv 또는 PATH 에 동작하는 cmake.exe + ninja.exe 가 없습니다 (pip install cmake ninja)'
 }
 
 function Find-Cuda {
@@ -130,7 +152,7 @@ function Find-CompilerMismatch($bpath, $compilers) {
 function Reset-BuildDirectory($bpath) {
     $directory = Get-Item -LiteralPath $bpath -ErrorAction Stop
     $terminal = Get-Item -LiteralPath (Join-Path $Root 'terminal') -ErrorAction Stop
-    $buildNames = 'build', 'build-vision', 'build-poly', 'build-vision-poly', 'build-hy4', 'build-inkling'
+    $buildNames = 'build', 'build-vision', 'build-poly', 'build-vision-poly', 'build-hy4', 'build-inkling', 'build-q4-lite'
     if ($terminal.FullName -ne (Join-Path $Root 'terminal') -or
         $directory.Parent.FullName -ne $terminal.FullName -or $directory.Name -notin $buildNames -or
         (($terminal.Attributes -bor $directory.Attributes) -band [IO.FileAttributes]::ReparsePoint)) {
@@ -190,6 +212,13 @@ function Step($name, $src, $bdir, $target, $artifact, $dest, $check, [string[]]$
     $good = if ($check -eq 'help') { $out.Trim() -and $rc -le 2 } else { $rc -eq 0 }
     if (-not $good) { $Results.Add("[실패] ${name}: 스모크 체크 실패 ($exe)"); Write-Host $out; return $false }
     Write-Host "  스모크 체크 OK: $(($out -split "`r?`n" | Select-Object -First 1))"
+    if ($name -eq 'Qwen4-Lite') {
+        $geo = (& $exe --geometry 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $geo -ne 'q4_lite') {
+            $Results.Add("[실패] ${name}: --geometry 확인 실패 (기대: q4_lite, 실제: $geo)"); return $false
+        }
+        Write-Host "  지오메트리 체크 OK: $geo"
+    }
 
     if (-not $NoDeploy) {
         $target_path = Join-Path $Root $dest
@@ -206,6 +235,7 @@ function Step($name, $src, $bdir, $target, $artifact, $dest, $check, [string[]]$
         $kind = if ($name -like '*Poly*') { 'poly' } else { 'strata' }
         if ($target -eq 'strata-hy4') { $kind = 'hy4' }
         if ($target -eq 'strata-inkling') { $kind = 'inkling2' }
+        if ($name -eq 'Qwen4-Lite') { $kind = 'q4_lite' }
         $vis = if ($VisionCuda -eq 'ON') { 'gpu' } else { 'cpu' }
         & python (Join-Path $Root 'update-build-json.py') $what --dir (Split-Path $dest) --kind $kind --arch $script:CudaArch --nvcc $script:Nvcc --vision $vis | Out-Host
         if ($LASTEXITCODE -ne 0) {
@@ -277,6 +307,9 @@ try {
     }
     if ($done -and $Steps -contains 'inkling') {
         $done = Step 'Inkling' (Join-Path $Root 'engine') 'terminal/build-inkling' 'strata-inkling' 'src\inkling2\strata-inkling.exe' 'terminal\engine-inkling2\strata-inkling.exe' 'version' (@('-DSTRATA_ENABLE_CUDA=ON', '-DSTRATA_BUILD_TESTS=OFF', '-DSTRATA_BUILD_INKLING=ON', '-DSTRATA_BUILD_INKLING2=ON') + $cudaDefs)
+    }
+    if ($done -and $Steps -contains 'q4-lite') {
+        $done = Step 'Qwen4-Lite' (Join-Path $Root 'engine') 'terminal/build-q4-lite' 'strata' 'strata.exe' 'terminal\engine-q4_lite\strata.exe' 'version' (@('-DSTRATA_ENABLE_CUDA=ON', '-DSTRATA_BUILD_TESTS=OFF', '-DSTRATA_GEOMETRY=q4_lite') + $cudaDefs)
     }
     if ($done) { Banner '모든 빌드 완료' } else { Write-Host "`n빌드가 중단되었습니다. 위 로그를 확인하세요." -ForegroundColor Red; $rc = 1 }
 } catch {

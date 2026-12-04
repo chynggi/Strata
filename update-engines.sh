@@ -37,12 +37,12 @@ for a in "$@"; do
   case "$a" in
     --pull) DO_PULL=1 ;;
     --no-deploy) DEPLOY=0 ;;
-    strata|vision|poly|poly-vision|hy4|inkling) SELECTED+=("$a") ;;
+    strata|vision|poly|poly-vision|hy4|inkling|q4-lite) SELECTED+=("$a") ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "알 수 없는 인자: $a  (--help 참고)"; exit 2 ;;
   esac
 done
-[ ${#SELECTED[@]} -eq 0 ] && SELECTED=(strata vision poly poly-vision hy4 inkling)
+[ ${#SELECTED[@]} -eq 0 ] && SELECTED=(strata vision poly poly-vision hy4 inkling q4-lite)
 want() { local s; for s in "${SELECTED[@]}"; do [ "$s" = "$1" ] && return 0; done; return 1; }
 
 banner() { printf '\n\033[1;36m==== %s ====\033[0m\n' "$*"; }
@@ -132,6 +132,7 @@ step_build() {
       strata-hy4) kind=hy4 ;;
       strata-inkling) kind=inkling2 ;;
     esac
+    [ "$name" = "Qwen4-Lite" ] && kind=q4_lite
     if ! python3 "$ROOT/update-build-json.py" "$what" --dir "terminal/$(basename "$(dirname "$dest")")" --kind "$kind" --arch "$CUDA_ARCH" --nvcc "$NVCC" --vision "$vis"; then
       RESULTS+=("✗ $name: BUILD.json 갱신 실패 ($(dirname "$dest")/BUILD.json) — 바이너리는 배포됨"); return 1
     fi
@@ -178,6 +179,8 @@ run_all() {
       -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_BUILD_HY4=ON -DSTRATA_BUILD_INKLING=OFF "${CUDA_DEFS[@]}" || return 1; }
   want inkling && { step_build Inkling "$ROOT/engine" terminal/build-inkling-linux strata-inkling src/inkling2/strata-inkling terminal/engine-inkling2/strata-inkling version \
       -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_BUILD_INKLING=ON -DSTRATA_BUILD_INKLING2=ON "${CUDA_DEFS[@]}" || return 1; }
+  want q4-lite && { step_build Qwen4-Lite "$ROOT/engine" terminal/build-q4-lite-linux strata strata terminal/engine-q4_lite/strata version \
+      -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_GEOMETRY=q4_lite "${CUDA_DEFS[@]}" || return 1; }
   return 0
 }
 run_all

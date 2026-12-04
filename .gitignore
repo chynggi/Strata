@@ -67,6 +67,7 @@ build-vision-cuda12.bat
 /terminal/engine/
 /terminal/engine-hy4/
 /terminal/engine-inkling2/
+/terminal/engine-q4_lite/
 /terminal/engine-sycl/
 /engine-sycl/
 /terminal/engine-feed/
