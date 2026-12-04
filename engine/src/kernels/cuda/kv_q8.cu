@@ -78,7 +78,8 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
                                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                    int head_dim, int page_size, KvHostPools host, bool is_v) {
+                                    int head_dim, int page_size, KvHostPools host, bool is_v
+                                    STRATA_KVF8_PARAM(fp8)) {
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
     const int groups = head_dim / KV_Q8_GROUP;
@@ -117,16 +118,20 @@ template <bool MULTI = false>
 __global__ void kv_append_q8_kernel(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                                     const int32_t* table, const int32_t* step, const float* kcur, const float* vcur,
                                     int kv_heads, int head_dim, int page_size, KvHostPools host,
-                                    int step_stride = 0, int cur_stride = 0) {
+                                    int step_stride = 0, int cur_stride = 0 STRATA_KVF8_PARAM(fp8)) {
     const int j = MULTI ? (int) blockIdx.z >> 1 : 0;
     kv_append_q8_body(k_q, v_q, k_scale, v_scale, table, step + (size_t) j * step_stride,
                       kcur + (size_t) j * cur_stride, vcur + (size_t) j * cur_stride,
-                      kv_heads, head_dim, page_size, host, (blockIdx.z & 1) != 0);
+                      kv_heads, head_dim, page_size, host, (blockIdx.z & 1) != 0
+#if defined(STRATA_KV_FP8)
+                      , fp8
+#endif
+    );
 }
 
 __global__ void kv_append_q8_group_kernel(KvAppendQ8Groups groups, const int32_t* step, int step_stride,
                                            const float* kcur, const float* vcur, int cur_stride,
-                                           int kv_heads, int head_dim, int page_size) {
+                                           int kv_heads, int head_dim, int page_size STRATA_KVF8_PARAM(fp8)) {
     const int row = (int) blockIdx.z >> 1;
     int i = 0;
     while (i < groups.ng && row >= groups.group[i].first + groups.group[i].ntok) ++i;
@@ -134,7 +139,11 @@ __global__ void kv_append_q8_group_kernel(KvAppendQ8Groups groups, const int32_t
     const auto& g = groups.group[i];
     kv_append_q8_body(g.k_q, g.v_q, g.k_scale, g.v_scale, g.page_table,
                       step + (size_t) row * step_stride, kcur + (size_t) row * cur_stride,
-                      vcur + (size_t) row * cur_stride, kv_heads, head_dim, page_size, g.host, (blockIdx.z & 1) != 0);
+                      vcur + (size_t) row * cur_stride, kv_heads, head_dim, page_size, g.host, (blockIdx.z & 1) != 0
+#if defined(STRATA_KV_FP8)
+                      , fp8
+#endif
+    );
 }
 #endif  // __HIPCC__
 
@@ -271,7 +280,8 @@ void kv_append_q8_groups(const KvAppendQ8Groups& groups, const int32_t* step, in
     if (n_tok < 1 || groups.ng < 1 || groups.ng > kKvAppendMaxGroups) return;
     dim3 grid((int) s.n_head_kv, (int) s.head_dim / KV_Q8_GROUP, 2 * n_tok);
     kv_append_q8_group_kernel<<<grid, KV_Q8_GROUP, 0, (cudaStream_t) stream>>>(
-        groups, step, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+        groups, step, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size
+        STRATA_KVF8_ARG);
     check("kv_append_q8 (groups) launch");
 }
 #endif  // !__HIPCC__
