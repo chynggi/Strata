@@ -216,6 +216,49 @@ Run **`strata connect`** to see setup instructions for your tool. [Connection gu
 [All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
 [Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
 
+## BasinKV (OasisKV) Integration (`strata-poly`)
+
+This fork integrates a clean-room native C++/CUDA/HIP implementation of [BasinKV](https://github.com/zellige-ai/basinkv) (Apache-2.0, by [Zellige](https://zellige.ai)) in `strata-poly` (`--basinkv`, opt-in; see [docs/BASINKV.md](docs/BASINKV.md)), providing bounded-VRAM sparse KV-cache offloading and lookahead prefetching for long-context models including `Qwen4-35B-A3B` (`qwen4exp`) and `Qwen3.6-35B-A3B` (`qwen35moe`).
+
+Key features:
+- Fixed-size GPU FP16 hot slab (`--basinkv-resident`, default `2048` tokens) with asynchronous lookahead prefetching over PCIe
+- Compressed GPU block indexes: Shrunk-Box Quest INT8 (`--basinkv-index quest`) and WHT-rotated SphereIndex INT4 (`--basinkv-index sphere`)
+- Compressed pinned host KV tiers (`--basinkv-kv-quant int8` / `wht_int4`) compatible with embedded MTP and external DFlash2 drafters
+
+References & attribution:
+- **BasinKV** (implementation & technical paper): Zellige, *BasinKV: Bounded-VRAM Long-Context Serving in SGLang, llama.cpp, and vLLM*, [technical paper](https://zellige.ai/research/basinkv), [GitHub](https://github.com/zellige-ai/basinkv) (Apache-2.0).
+- **OasisKV** (foundational architecture): C. Xiao, S. Cho, J. We, Z. Niu, J. Cheng, Y. Zhao, Y. Kwon, Y. Xiong, R. Ma, J. Liu. *OasisKV: Scaling in-decode KV cache beyond HBM with lookahead sparse prefetching*. [arXiv:2608.08097](https://arxiv.org/abs/2608.08097), 2026.
+- **Quest** (query-aware page scoring): J. Tang, Y. Zhao, K. Zhu, G. Xiao, B. Kasikci, S. Han. *Quest: Query-aware sparsity for efficient long-context LLM inference*. ICML (PMLR 235), 2024.
+
+### Citation (BasinKV / OasisKV / Quest)
+
+```bibtex
+@misc{zellige2026basinkv,
+  author = {{Zellige}},
+  title = {{BasinKV}: Bounded-{VRAM} Long-Context Serving in {SGLang}, {llama.cpp}, and {vLLM}},
+  url = {https://github.com/zellige-ai/basinkv},
+  note = {Technical paper: https://zellige.ai/research/basinkv},
+  year = {2026},
+}
+
+@article{xiao2026oasiskv,
+  author = {Can Xiao and Sukmin Cho and J. We and Z. Niu and J. Cheng and Y. Zhao and Y. Kwon and Y. Xiong and R. Ma and J. Liu},
+  title = {{OasisKV}: Scaling In-Decode {KV} Cache Beyond {HBM} with Lookahead Sparse Prefetching},
+  journal = {arXiv preprint arXiv:2608.08097},
+  url = {https://arxiv.org/abs/2608.08097},
+  year = {2026},
+}
+
+@inproceedings{tang2024quest,
+  author = {Jiaming Tang and Yilong Zhao and Kan Zhu and Guangxuan Xiao and Baris Kasikci and Song Han},
+  title = {{Quest}: Query-Aware Sparsity for Efficient Long-Context {LLM} Inference},
+  booktitle = {Proceedings of the 41st International Conference on Machine Learning (ICML)},
+  series = {Proceedings of Machine Learning Research},
+  volume = {235},
+  year = {2024},
+}
+```
+
 ## Sponsors of Strata
 
 <!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->

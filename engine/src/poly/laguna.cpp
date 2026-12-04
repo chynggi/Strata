@@ -80,14 +80,8 @@ void Laguna::load_geometry() {
     swa_.assign((size_t) n_layer_, 0);
     if (window_ > 0) {
         const MetaValue* pattern = find("attention.sliding_window_pattern");
-        if (pattern && pattern->type == MetaType::ARRAY) {
-            for (int il = 0; il < n_layer_; ++il)
-                swa_[(size_t) il] = of_layer(*pattern, il) != 0;
-        } else {
-            const uint64_t period = pattern ? pattern->u : kPeriod;
-            for (int il = 0; il < n_layer_; ++il)
-                swa_[(size_t) il] = period == 0 || (uint64_t) il % period != 0;
-        }
+        for (int il = 0; il < n_layer_; ++il)
+            swa_[(size_t) il] = pattern ? of_layer(*pattern, il) != 0 : il % kPeriod != 0;
     }
 
     // the rotation: a full layer turns rope.dimension_count values with rope.freq_base and the file's scaling; a
@@ -105,19 +99,18 @@ void Laguna::load_geometry() {
     const MetaValue* scaling = find("rope.scaling.type");
     const std::string kind = scaling && scaling->type == MetaType::STRING ? scaling->s : std::string("none");
     need(kind == "none" || kind == "yarn" || kind == "linear", "rope.scaling.type is not none, linear or yarn");
-    const float factor = kind == "none" ? 1.0f : (float) num("rope.scaling.factor", 1.0);
-    need(factor > 0.f, "bad rope.scaling.factor");
+    const float factor = (float) num("rope.scaling.factor", 1.0);
+    need(kind == "none" || factor > 0.f, "bad rope.scaling.factor");
     yarn_ = RopeYarn{};
-    yarn_.freq_scale = 1.0f / factor;
-    yarn_.ext_factor = (float) num("rope.scaling.yarn_ext_factor", -1.0);
-    if (yarn_.ext_factor < 0.f) yarn_.ext_factor = kind == "yarn" ? 1.0f : 0.0f;
-    float attn = (float) num("rope.scaling.yarn_attn_factor", 1.0);
-    const float rope_attn = (float) num("rope.scaling.attn_factor", 1.0);
-    yarn_on_ = factor != 1.f || yarn_.ext_factor != 0.f || attn * rope_attn != 1.f;
-    if (yarn_on_) {
+    yarn_on_ = false;
+    if (kind != "none" && factor != 1.f) {
+        yarn_on_ = true;
+        yarn_.freq_scale = 1.0f / factor;
         // llama-context.cpp: the attention factor; for YaRN its own magnitude, cancelled there and put back by
         // ggml's rope_yarn (1 + 0.1 * ln(1 / freq_scale)), so the rotated values come out scaled by about that
-        if (yarn_.ext_factor != 0.f) {
+        float attn = (float) num("rope.scaling.yarn_attn_factor", 1.0);
+        if (kind == "yarn") {
+            yarn_.ext_factor = 1.0f;
             auto mscale = [](float scale, float m) { return scale <= 1.0f ? 1.0f : 0.1f * m * std::log(scale) + 1.0f; };
             const float log_mul = (float) num("rope.scaling.yarn_log_multiplier", 0.0);
             attn = log_mul != 0.f ? mscale(factor, 1.0f) / mscale(factor, log_mul) : mscale(factor, 1.0f);
@@ -130,7 +123,7 @@ void Laguna::load_geometry() {
             yarn_.corr_high =
                 std::min((float) (rot_full_ - 1), std::ceil(yarn_corr_dim(rot_full_, n_orig, slow, base_full)));
         }
-        attn *= rope_attn;
+        attn *= (float) num("rope.scaling.attn_factor", 1.0);
         yarn_.mscale = yarn_.ext_factor != 0.f ? attn * (1.0f + 0.1f * std::log(1.0f / yarn_.freq_scale)) : attn;
         std::fprintf(stderr,
                      "strata-poly: laguna: full layers turn %d of %d values by %s (factor %g, pairs %g to %g, "

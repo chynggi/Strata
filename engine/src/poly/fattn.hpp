@@ -1,5 +1,6 @@
-// src/poly/fattn.hpp - a prompt batch's attention with llama.cpp's flash-attention MMA kernel (fattn_mma.cuh, MIT)
-// over a q8_0 or fp16 cache: heads of 256 values, 8 or 16 heads a group (Qwen3.6 / Ornith 122B).
+// src/poly/fattn.hpp - a prompt batch's attention with llama.cpp's flash-attention MMA kernel (fattn_mma.cuh, MIT;
+// in a build without llama.cpp the same kernel cut down to these shapes, fattn_mma_d256.cuh) over a q8_0 or fp16
+// cache: heads of 256 values, 8 or 16 heads a group (Qwen3.6 / Ornith 122B), on Ampere or later NVIDIA cards.
 // The keys go in blocks: under q8_0 each block's K and V are dequantized to fp16 in the scratch, the kernel attends
 // to them with the causal mask computed from the positions, and the blocks' results are merged by their softmax max
 // and sum.  An fp16 cache is read where it lies, but for the last block (the batch's own rows), which is copied.
@@ -41,12 +42,15 @@ bool fdec_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_float
 /// for `room` rows then (a recorded launch).  The keys go in splits of 1,024 rows on the tensor cores, read once
 /// for up to 4 tokens (group 8) or 2 (group 16), and the splits are merged; a token gets the same bits alone or
 /// with others. scratch holds the splits' results; false, with nothing enqueued, where fdec_fits() is false.
+/// With `whole` the call's tokens see each other: each attends up to the call's last row (as attend()'s whole), and
+/// with ml_out (n_head floats a token pair) each token's (max, sum) of its softmax is written there for merging.
 bool fdec_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, const long long* at, int room, float* out,
-             int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream);
+             int dim, int n_head, int kv_heads, float scale, float* scratch, size_t scratch_floats, void* stream,
+             bool whole = false, float* ml_out = nullptr);
 
 /// fdec_q8() over an fp16 cache (keys and vals, kv_heads * dim halves a row), read where it lies.
 bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, const long long* at,
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
-              size_t scratch_floats, void* stream);
+              size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr);
 
 }  // namespace strata::poly

@@ -139,9 +139,25 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int type, int64
     ck("mmq quantize");
 }
 
+bool Mmq::reads_by_index(int, int64_t) { return false; }
+
+bool Mmq::int8(int, int64_t) { return false; }
+
+// llama.cpp's tiles write dst's rows themselves; what a launch takes beside (the stream-k sums) comes from the
+// context's pool
+Mmq::Work Mmq::work(int, int64_t, int64_t, int64_t, bool, int64_t) { return {}; }
+
+void Mmq::mul_at(const void*, const int64_t*, int, int64_t, int64_t, int, const void*, const int32_t*, const int32_t*,
+                 int64_t, int64_t, float*, int64_t, void*, const int32_t*) {
+    throw std::logic_error("strata-poly prompt product: matrices at offsets need int8() (mmq_own.cu)");
+}
+
+void Mmq::give(float*, size_t, void*, size_t, void*) {}
+
 void Mmq::mul(const void* w, int type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
               const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-              int64_t ld_dst, void* stream) {
+              int64_t ld_dst, void* stream, const int32_t* from) {
+    if (from) throw std::logic_error("strata-poly prompt product: llama.cpp's tiles read no rows by index");
     if (n <= 0 || max_rows <= 0) return;
     const ggml_type t = (ggml_type) type;
     // the matrices are the channels of x; the tokens' rows are the columns of y and of dst
