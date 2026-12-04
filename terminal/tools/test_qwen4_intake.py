@@ -224,8 +224,8 @@ class RealSets(unittest.TestCase):
         text = "\n".join(v["blockers"])
         self.assertIn("deepseek41", text)
         self.assertIn("strata-dsv41", text)
-        self.assertIn("joyai-llm", text)           # the pre-tokenizer
-        self.assertIn("MXFP4", text)               # a quant type with no kernel in any Qwen path list
+        # (fork: "joyai-llm" and MXFP4 are supported in this fork; F8_E4M3 remains unsupported)
+        self.assertIn("F8_E4M3", text)               # a quant type with no kernel in any Qwen path list
         self.assertEqual(v["backends"], [])
         self.assertEqual(len(r["files"]), 9)
 
@@ -369,11 +369,11 @@ class SyntheticSets(unittest.TestCase):
             for f in files:
                 for t in f["tensors"]:
                     if t[0] == "blk.5.attn_qkv.weight":
-                        t[2] = 10                     # Q2_K as a dense projection: not in any native_mmvq_supported list
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "q2k", retype))
+                        t[2] = 3                      # Q4_1 as a dense projection: not in any native_mmvq_supported list (fork supports Q2_K in CUDA mmvq)
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "q4_1", retype))
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("Q2_K" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("Q4_1" in b for b in v["blockers"]), v["blockers"])
 
     def test_an_unknown_pre_tokenizer_is_case_c(self):
         r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen99")),
