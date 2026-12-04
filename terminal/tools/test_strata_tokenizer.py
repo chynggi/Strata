@@ -421,7 +421,7 @@ class PreTokenizerType(unittest.TestCase):
 
     def test_unknown_types_are_refused_with_the_name(self):
         # (fork: "joyai-llm" is not here - it is one of the fork's PRE_SEQUENCES, DeepSeek's split, test_fork_pre_types)
-        for p in ("qwen3", "default", "gpt2", "llama-bpe", "Qwen35", " qwen35"):
+        for p in ("qwen3", "qwen5", "default", "gpt2", "llama-bpe", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -443,7 +443,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen3")
+        w.add("tokenizer.ggml.pre", "qwen5")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:
