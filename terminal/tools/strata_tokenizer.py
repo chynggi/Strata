@@ -143,6 +143,14 @@ QWEN2_PATTERN = (
 )
 
 
+# Ling-3.2-Air's pre-tokenizer: ONE Split, copied from the model's tokenizer.json (Section 0 of the .strata file).  It is the qwen2 rule spelled with possessive quantifiers
+# (`?+`, `++`) and a single `[\r\n]` after `\s*`: the same pieces (the possessive forms only forbid a backtrack that could not match anyway).  Checked piece for piece against
+# the Hugging Face `tokenizers` package (terminal/tools/test_ling32_tokenizer_convert.py).  The tokenizer.json's normalizer is NFC: Tokenizer(normalizer="nfc").
+LING32_PATTERN = (
+    r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"
+)
+
+
 def _sequence_findall(patterns, text: str) -> list[str]:
     """llama.cpp's unicode_regex_split: the pieces of `text` after each pattern in turn splits every piece into its
     matches and the unmatched spans between them."""
@@ -214,6 +222,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
+    if p == "ling32":
+        return "ling32"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
     if p in O200K_PRES:
@@ -225,10 +235,14 @@ def pre_tokenizer_kind(pre) -> str | None:
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None, normalizer: str | None = None):
         self.tokens = tokens
         self.pre = pre
         self.raw = pre in RAW
+        # the tokenizer.json's text normalizer: "nfc" (Ling-3.2-Air) composes the text between special tokens before it is split; None applies none
+        if normalizer not in (None, "", "nfc"):
+            raise ValueError("this tokenizer names a text normalizer Strata does not have (%r)" % (normalizer,))
+        self.nfc = normalizer == "nfc"
         if pre_tokenizer_kind(pre) is None:
             # Not a fallback: another model's pre-tokenizer splits text differently, so encoding with the qwen35 rule would
             # change every prompt without any error (llama.cpp has one rule per `tokenizer.ggml.pre` type for the same reason).
@@ -268,13 +282,12 @@ class Tokenizer:
             self.ranks[(p0, p1)] = i
         kind = pre_tokenizer_kind(pre)
         self.pre_sequence = PRE_SEQUENCES.get(pre) or (DEEPSEEK3_SEQUENCE if kind == "deepseek3" else None)
-        default_pattern = {"qwen2": QWEN2_PATTERN, "o200k": O200K_PATTERN}.get(kind, QWEN35_PATTERN)
+        default_pattern = {"qwen2": QWEN2_PATTERN, "o200k": O200K_PATTERN, "ling32": LING32_PATTERN, "inkling2": O200K_PATTERN}.get(kind, QWEN35_PATTERN)
         self.pre_pattern = self.pre_sequence[-1] if self.pre_sequence else PRE_PATTERNS.get(pre, default_pattern)
         self.ignore_merges = pre in IGNORE_MERGES or kind == "o200k"
         self._re = regex.compile(self.pre_pattern)
         self._seq = [regex.compile(x) for x in self.pre_sequence] if self.pre_sequence else None
         self._split = self._pieces                     # upstream's name for the pre-tokenizer's split
-
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
         #
@@ -511,6 +524,9 @@ class Tokenizer:
         if self.raw:
             return self._encode_raw(text)
         out: list[int] = []
+        if self.nfc:
+            import unicodedata
+            text = unicodedata.normalize("NFC", text)
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
