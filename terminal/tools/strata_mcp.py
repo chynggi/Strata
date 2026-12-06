@@ -774,7 +774,10 @@ class Strata:
     def size_table(self, models, family) -> dict:
         """setup's sizes for a family: the family's own (the fork's community GGUFs), else MODELS' for it."""
         fam = self.tables()[1].get(family) or {}
-        return fam.get("models") or fam.get("sizes") or {m: d for m, d in models.items()
+        own = fam.get("models") or fam.get("sizes")
+        if isinstance(own, (list, tuple)):              # a fork family that lists its sizes by name only (setup.py "qwen4": "sizes": (...))
+            own = {m: {} for m in own}
+        return own or {m: d for m, d in models.items()
                                     if family in d.get("families", ("qwen", "swift"))}
 
     def own_families(self) -> dict:
@@ -2164,6 +2167,8 @@ class Strata:
             for m in self.sizes_of(models, f):
                 own = self.own_size(f, m)
                 d = own or table[m]
+                if "ram_gb" not in d and "footprint_gb" not in d:   # a fork family listed by name only (setup.py "qwen4"): no sizing data for the menu
+                    continue
                 tag = (fd.get("tag", "") + m).lower()
                 if own and own.get("hy4"):              # Hy4-Flash: the GGUF builds only on an NVIDIA computer (or while installed), the `.strata` builds only with a source or files here
                     if (own.get("gguf") and not self.hy4_gguf_visible(hw) and tag not in have) or (not own.get("gguf") and not self.hy4_visible()):
@@ -2230,6 +2235,8 @@ class Strata:
                               # which graphics cards to use for it (strata_control/gpu_fit.py, the one rule app / Terminal / setup share):
                               # only with two or more cards that count; "recommended" names the pre-selected option
                               "gpu_options": None if own else self.gpu_options(d, ram, hw)})   # Qwen3.6 runs on one card so far
+            if not sizes and isinstance(fd.get("sizes"), (list, tuple)):    # every size skipped above: no group
+                continue
             if not sizes and fd.get("hy4"):             # Hy4-Flash with no build offered on this computer (no source or files for the `.strata` builds, no NVIDIA card for the GGUF ones): no group
                 continue
             out.append({"family": f, "title": fd["title"], "about": fd.get("about"),
