@@ -4199,10 +4199,13 @@ static int hc_q8_bf16tc_mode() {
 #endif
 }
 
-// Keep the same per-row arithmetic while exposing more row groups.
+// Keep the same per-row arithmetic while exposing more row groups.  STRATA_GR_DOWN_RPW=1|2|4 (upstream) sets every T; else STRATA_HC_Q8_FAST
+// (fork); else T = 1 takes one row per warp (upstream: UD-Q4_K_XL on an RTX 5090, decode 281 -> 289 tok/s) and windows take hc_q8_fast_rows' default.
 template <int T> void launch_q8_fast_down(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
     static const int rows = [] {
+        if (const char* r = std::getenv("STRATA_GR_DOWN_RPW")) { const int x = std::atoi(r); return (x == 1 || x == 2) ? x : 4; }
         const char* v = std::getenv("STRATA_HC_Q8_FAST");
+        if (!v && T == 1) return 1;
 #if defined(__HIPCC__)
         constexpr bool q4_lite_cuda = false;
 #else
@@ -5654,6 +5657,13 @@ void fused_gr_persist_init() {
     if (dev < 0 || dev >= 64 || hcp::g_dev[dev].tried) return;
     hcp::DevState& st = hcp::g_dev[dev];
     st.tried = true;
+#if !defined(__HIPCC__)
+    // CUDA: its self-check fails on an RTX 5090 (finite = false at one token) and the failed launch leaves the context in a state where the engine's first pinned
+    // allocation then reports pinned-memory-exhausted and the server never starts.  The read was written and measured for HIP (gfx1030); on CUDA the staged read
+    // is the default and already beats it, so the switch is a no-op here.
+    std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: the persistent read is HIP-only\n", dev);
+    return;
+#endif
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
     if (prop.warpSize != 32) {
