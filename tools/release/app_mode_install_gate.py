@@ -43,6 +43,7 @@ REPO = HERE.parents[1]
 NOT_APP_RUN_SITES = {
     "pip_install": "returns first in CONTROL mode (the app ships its hash-locked packages)",
     "rocm_root": "pip wheels of AMD's ROCm: the app's engine is a component, never built or fetched by setup",
+    "rocm_win_root": "the fork's Windows ROCm (TheRock wheels) for a HIP source build: the app's engine is a component",
     "install_build_tools": "compiler and package-manager installs of a source build; never reached in CONTROL mode",
     "cmake_build": "the engine's CMake build (`--build`), refused for CONTROL by setup",
     "build_shape_engine": "compiles a shape engine from source; the app fetches it as a component",
@@ -328,6 +329,8 @@ def stage_plans(S, root: Path) -> None:
                 for family in families:
                     for model in s.sizes_of(models, family):
                         md = s.own_size(family, model) or models.get(model) or {}
+                        if isinstance(families[family].get("sizes"), (list, tuple)):  # a fork family listed by size name only (setup.py "qwen4"): no sizing data, so the app's model table leaves it out
+                            continue
                         dims = app_settings(family, md, qwen4_family)
                         app_default = {"vision": "yes", "kv": "int8", "low_ram": "auto", "context": 131072}
                         cases = [("nothing chosen", {}), ("the app's defaults", dict(app_default))]
