@@ -7,9 +7,11 @@
 #   .\update-engines.ps1                       # 6개 전부
 #   .\update-engines.ps1 -Pull                 # 먼저 git pull --ff-only
 #   .\update-engines.ps1 strata poly           # 일부만 (strata | vision | poly | poly-vision | hy4 | inkling), 항상 위 순서
-#   .\update-engines.ps1 -NoDeploy             # 빌드만, engine/ 은 건드리지 않음
-# 환경 변수(선택): VCVARS, CUDA_ROOT, CUDA_ARCH, JOBS, VISION_CUDA=ON, LLAMA_DIR, VISION_LLAMA_DIR
+#   .\update-engines.ps1 -NoDeploy             # 빌드만, engine/ 및 기본 실행 경로는 건드리지 않음
+# 환경 변수(선택): VCVARS, CUDA_ROOT, CUDA_ARCH, JOBS, VISION_CUDA=ON, LLAMA_DIR, VISION_LLAMA_DIR, STRATA_COMPONENTS_DIR
 # 배포 후 BUILD.json 도 strata launch(terminal/setup.py)와 같은 방식으로 갱신한다 (update-build-json.py).
+# 기본 Strata / Strata-Vision 빌드 배포 시 Windows 기본 실행 경로(%LOCALAPPDATA%\Strata\components\engine)에도
+# 로컬 컴포넌트 패키지를 생성/갱신하고 활성화한다 (deploy-engine-component.py).
 # (더블클릭/CMD 용: update-engines.bat)
 
 [CmdletBinding()]
@@ -249,6 +251,21 @@ function Step($name, $src, $bdir, $target, $artifact, $dest, $check, [string[]]$
     return $true
 }
 
+function Deploy-DefaultComponent {
+    Banner '[Strata 컴포넌트] Windows 기본 실행 경로 배포'
+    $srcDir = Join-Path $Root 'terminal\engine'
+    $out = & python (Join-Path $Root 'deploy-engine-component.py') --src $srcDir --backend cuda 2>&1
+    $code = $LASTEXITCODE
+    foreach ($line in $out) { Write-Host $line }
+    if ($code -ne 0) {
+        $Results.Add('[실패] Strata 컴포넌트: 기본 실행 경로 배포 실패 (위 로그 확인)')
+        return $false
+    }
+    $summaryLine = ($out | Where-Object { $_ -match '\S' } | Select-Object -Last 1)
+    $Results.Add("[성공] Strata 컴포넌트: $($summaryLine.ToString().Trim())")
+    return $true
+}
+
 # ---- 실행 --------------------------------------------------------------------------------------
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $Lock = Join-Path $LogDir '.lock'
@@ -290,11 +307,17 @@ try {
 
     # 한 단계가 실패하면 뒤 단계는 실행하지 않는다 (순차, 실패 시 중단)
     $done = $true
+    $baseEngineUpdated = $false
     if ($done -and $Steps -contains 'strata') {
         $done = Step 'Strata' (Join-Path $Root 'engine') 'terminal/build' 'strata' 'strata.exe' 'terminal\engine\strata.exe' 'version' (@('-DSTRATA_ENABLE_CUDA=ON', '-DSTRATA_BUILD_TESTS=OFF') + $cudaDefs)
+        if ($done) { $baseEngineUpdated = $true }
     }
     if ($done -and $Steps -contains 'vision') {
         $done = Step 'Strata-Vision' $VisionSrc 'terminal/build-vision' 'strata-vision' 'bin\strata-vision.exe' 'terminal\engine\strata-vision.exe' 'version' $visionDefs
+        if ($done) { $baseEngineUpdated = $true }
+    }
+    if ($done -and -not $NoDeploy -and $baseEngineUpdated) {
+        $done = Deploy-DefaultComponent
     }
     if ($done -and $Steps -contains 'poly') {
         $done = Step 'Strata-Poly' (Join-Path $Root 'engine') 'terminal/build-poly' 'strata-poly' 'strata-poly.exe' 'terminal\engine-poly\strata-poly.exe' 'help' (@('-DSTRATA_ENABLE_CUDA=ON', '-DSTRATA_BUILD_TESTS=OFF') + $cudaDefs + @('-DSTRATA_BUILD_POLY=ON', "-DSTRATA_GGML_DIR=$(Fwd $LlamaDir)"))

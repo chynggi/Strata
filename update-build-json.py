@@ -62,7 +62,7 @@ def main():
             dirs = [str(d) for d in (bindir, bindir / "x64", bindir.parent / "lib64", *sorted(bindir.parent.glob("targets/*/lib"))) if d.is_dir()]
         if a.kind == "poly":
             dirs += [d for d in S.cuda_lib_dirs(13) if d not in dirs]      # pip's, for an encoder kept beside it
-        meta.update({"source": "local", "version": S.source_version(), "archs": archs, "cuda_dirs": dirs,
+        meta.update({"source": "local", "version": S.source_version(), "backend": "cuda", "archs": archs, "cuda_dirs": dirs,
                      "toolkit": 13, "src": S.source_hash(S.ENGINE_SOURCES)})
         if a.kind in ("hy4", "inkling2", "ling32", "q4_lite"):
             from strata_control import shape_engine
