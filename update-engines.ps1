@@ -140,13 +140,20 @@ function Find-Cuda {
 function Find-CompilerMismatch($bpath, $compilers) {
     $cache = Join-Path $bpath 'CMakeCache.txt'
     if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) { return }
+    $found = @{}
     foreach ($line in Get-Content -LiteralPath $cache -ErrorAction Stop) {
         if ($line -match '^(CMAKE_(?:C|CXX|CUDA)_COMPILER):[^=]+=(.*)$') {
             $key = $Matches[1]
             $cached = Fwd $Matches[2]
-            if ($compilers.Contains($key) -and $cached -ne $compilers[$key]) {
+            $found[$key] = $true
+            if ($compilers.Contains($key) -and $cached -cne $compilers[$key]) {
                 return "${key}: $cached -> $($compilers[$key])"
             }
+        }
+    }
+    foreach ($key in $compilers.Keys) {
+        if (-not $found.ContainsKey($key)) {
+            return "${key}: <missing> -> $($compilers[$key])"
         }
     }
 }
@@ -185,7 +192,7 @@ function Step($name, $src, $bdir, $target, $artifact, $dest, $check, [string[]]$
     $toolchainFile = Join-Path $bpath '.strata-toolchain.json'
     $mismatch = Find-CompilerMismatch $bpath $compilers
     if (-not $mismatch -and (Test-Path -LiteralPath $toolchainFile -PathType Leaf) -and
-        ([string](Get-Content -LiteralPath $toolchainFile -Raw -ErrorAction Stop)).Trim() -ne $toolchain) {
+        ([string](Get-Content -LiteralPath $toolchainFile -Raw -ErrorAction Stop)).Trim() -cne $toolchain) {
         $mismatch = 'MSVC, Windows SDK 또는 CUDA 설정 변경'
     }
     if ($mismatch) {
