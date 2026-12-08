@@ -17,9 +17,11 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include "strata/core/emulate.hpp"
 #include "strata/core/geometry.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -350,6 +352,7 @@ struct State {
     }
 
     bool find_cached(const void* src_ptr, int type, int64_t N, int64_t K, uint8_t*& out_fp8, uint8_t*& out_sf) const {
+        if (src_ptr == nullptr) return false;
         for (const auto& e : wcache) {
             if (e.src_ptr == src_ptr && e.type == type && e.n == N && e.k == K) {
                 out_fp8 = e.fp8;
@@ -510,21 +513,25 @@ inline bool enabled() {
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (env == 0) return false;
-    static int dev_ok[64] = {};
+    static std::atomic<int> dev_ok[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return false;
     }
-    if (dev_ok[dev] == 0) {
+    int state = dev_ok[dev].load(std::memory_order_relaxed);
+    if (state == 0) {
         int ma = 0, mi = 0;
-        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        ma == 12 && (mi == 0 || mi == 1);
+        const bool got = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        const int em_ma = strata::cc_major_of(ma);
+        const int em_mi = strata::cc_minor_of(mi);
+        const bool ok = got && em_ma == 12 && (em_mi == 0 || em_mi == 1);
         if (!ok) (void) cudaGetLastError();
-        dev_ok[dev] = ok ? 1 : -1;
+        state = ok ? 1 : -1;
+        dev_ok[dev].store(state, std::memory_order_relaxed);
     }
-    return dev_ok[dev] > 0;
+    return state > 0;
 }
 
 }  // namespace strata::prefill::mxfp8

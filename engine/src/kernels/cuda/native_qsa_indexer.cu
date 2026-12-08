@@ -335,10 +335,10 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (rt.cos != nullptr)
-        append_groups<true><<<groups.ng, THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
+        append_groups<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
     else
-        append_groups<false><<<groups.ng, THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
+        append_groups<false><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

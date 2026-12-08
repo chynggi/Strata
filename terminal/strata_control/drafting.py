@@ -14,6 +14,7 @@ strata_control/draft_layer.py), so a setup run that rewrites the engine argument
   mtp      the model's own draft layer (``--mtp <folder>``) and none of the DFlash2 flags
   off      no draft layer and no DFlash2 (the same as ``"mtp": false``: the engine still looks ahead in the text with ``--spec``)
   auto     DFlash2 wherever the engine has it (DFLASH2_BACKENDS) and the model is Qwen3.8-Flash-Next, Gyro or an Unsloth quantization, the MTP everywhere else
+  manual   leave the supplied engine arguments unchanged (for model-specific packs such as Qwen4)
 
 Recommend, never force: a choice that cannot be applied (DFlash2 with several requests at once, no drafter file yet) does not stop the
 start. The other drafter runs if it is on this computer, else none, and ``Decision.note`` says why in one short line. Nothing is loaded twice and the
@@ -1029,7 +1030,7 @@ class Decision:
 
 def normalize(value: Any) -> str:
     text = str(value if value is not None else DEFAULT_MODE).strip().lower()
-    return text if text in MODES else DEFAULT_MODE
+    return text if text in MODES or text == "manual" else DEFAULT_MODE
 
 
 #: Does the engine in this release run DFlash2 when it serves (the app and `strata launch`)? On this branch it does: `--draft dflash2` works with --serve for one
@@ -1968,6 +1969,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     `engine` is the engine program that will start (None: not known, the usual flags): an engine that only takes `--mtp DIR` for the vocabulary gets that
     (still without the MTP layer), and an engine without `--draft-fallback` gets no DFlash2 flag at all (the MTP, said in one line)."""
     args = [str(a) for a in cfg.get("args") or []]
+    if normalize(cfg.get("drafting")) == "manual":
+        # The caller supplies all draft flags, including a model-specific pack.
+        return Decision("manual", "dflash2" if _flag_value(args, "--draft") == "dflash2" else "mtp")
     if cfg.get("split_engine_note") and _flag_value(args, "--draft") == "dflash2":   # the all-cards split engine started with DFlash2 as its drafter (split_engine.split_config): its flags are its own, nothing is added or taken out
         return Decision("dflash2", "dflash2")
     q4_mode = q4_lite_draft_mode(cfg, family)
@@ -1994,6 +1998,28 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         cfg["args"] = user_args.merge(list(flags), _without_flag(args, "--draft"))
         return Decision("dflash2", "dflash2", flags=flags)
     mine = cfg.get("user_args") or []
+    q4_mode = q4_lite_draft_mode(cfg, family)
+    if q4_mode is not None:
+        from . import user_args
+        args = user_args.merge(args, cfg.get("user_args"))
+        if q4_mode in ("off", "mtp"):
+            base = strip_draft_flags(args)
+            cfg["args"] = strip_mtp_flags(base) if q4_mode == "off" else base
+            cfg["mtp"] = q4_mode == "mtp"
+            return Decision(q4_mode, q4_mode)
+        form = engine_form(engine)
+        if backend != "cuda" or form == FORM_NONE:
+            cfg["args"] = strip_draft_flags(args)
+            return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)
+        pack = _flag_value(args, "--draft-model")
+        head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
+        vocab = None
+        if not str(head).startswith("n") and not (_flag_value(args, "--mtp-draft-vocab") or _flag_value(args, "--mtp")):
+            vocab = vocab_path(args, data_dir)
+        tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or _flag_value(args, "--draft-tap") or None)
+        flags = engine_flags(pack, vocab, form, tap=tap)
+        cfg["args"] = user_args.merge(list(flags), _without_flag(args, "--draft"))
+        return Decision("dflash2", "dflash2", flags=flags)
     pinned_pack = _flag_value(mine, "--draft-model")     # the person's own drafter file, in either place: the config's keys or --draft-model in user_args
     name = cfg.get("model_name")
     named_pack = custom_pack(cfg) or (Path(pinned_pack) if pinned_pack else None)     # a named pack is the person's assertion: the family gate does not apply
