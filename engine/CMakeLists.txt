@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.75.2 LANGUAGES CXX)
+project(strata VERSION 0.1.77 LANGUAGES CXX)
 # MSVC on a non-UTF-8 code page (949 on a Korean Windows) warns C4819 for every non-ASCII byte in CUDA's own headers:
 # over 12,000 lines in one strata-poly build.  /wd4819 only silences that warning (the code compiles as before, unlike
 # /utf-8); it reaches ggml too, and the .cu files through -Xcompiler.
