@@ -587,6 +587,8 @@ class UsageSuite(unittest.TestCase):
     def test_a_server_without_pictures_gives_a_skip(self):
         class NoVision(StreamFake):
             def do_POST(self):
+                # read the request first: a reply to an unread body can reach a Windows client as a reset connection under load
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 raw = b'{"error": "this server has no picture reader"}'
                 self.send_response(400)
                 self.send_header("Content-Length", str(len(raw)))

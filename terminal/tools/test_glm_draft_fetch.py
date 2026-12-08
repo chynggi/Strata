@@ -2,7 +2,7 @@
 read, and what is written is a GGUF of its own with the tensors as the source has them.  A fake GGUF in memory -
 nothing is downloaded.
 
-    python -m unittest tools.test_glm_draft_fetch
+    python -m unittest tools.test_glm_draft_fetch   (from terminal/)
 """
 from __future__ import annotations
 

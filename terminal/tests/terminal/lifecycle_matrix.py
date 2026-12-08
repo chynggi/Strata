@@ -764,26 +764,28 @@ def run(names: list[str], *, real_config: Path | None = None, real_components: P
     results = []
     for name in names:
         saved = dict(os.environ)                      # a Rig points this process at its own folders; give them back
-        with tempfile.TemporaryDirectory(prefix="strata-matrix-") as tmp:
-            rig = Rig(Path(tmp), real_config=real_config, real_components=real_components, slow_steps=slow_steps if name == "serve-busy-stop" else 0)
-            try:
-                result = SCENARIOS[name](rig, vram)
-            except Exception as exc:  # noqa: BLE001
-                result = Result(name=name, ok=False, problems=[f"{type(exc).__name__}: {exc}"], marks=[])
-            results.append(result)
-            print(("PASS " if result["ok"] else "FAIL ") + name, result.get("seconds", ""), result.get("problems") or "",
-                  result.get("note", ""), flush=True)
-            try:
-                runtime_stop(rig)
-            except Exception:  # noqa: BLE001
-                pass
-            for ident in rig.engine_idents():
+        try:                                          # even when the folder cannot be removed (Windows: a child still holds a file), or the
+            with tempfile.TemporaryDirectory(prefix="strata-matrix-") as tmp:   # rest of the run inherits STRATA_NO_ACQUIRE=1 and the Rig's folders
+                rig = Rig(Path(tmp), real_config=real_config, real_components=real_components, slow_steps=slow_steps if name == "serve-busy-stop" else 0)
                 try:
-                    psutil.Process(ident.pid).kill()
-                except psutil.Error:
+                    result = SCENARIOS[name](rig, vram)
+                except Exception as exc:  # noqa: BLE001
+                    result = Result(name=name, ok=False, problems=[f"{type(exc).__name__}: {exc}"], marks=[])
+                results.append(result)
+                print(("PASS " if result["ok"] else "FAIL ") + name, result.get("seconds", ""), result.get("problems") or "",
+                      result.get("note", ""), flush=True)
+                try:
+                    runtime_stop(rig)
+                except Exception:  # noqa: BLE001
                     pass
-        os.environ.clear()
-        os.environ.update(saved)
+                for ident in rig.engine_idents():
+                    try:
+                        psutil.Process(ident.pid).kill()
+                    except psutil.Error:
+                        pass
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
     return results
 
 

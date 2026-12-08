@@ -588,13 +588,17 @@ class Catalog:
             base = Path(self.data_dir())
         except Exception:                                  # noqa: BLE001
             base = None
+        try:                                               # the family tables once for every row, not twice per row (model_folder_trace)
+            families = _merge_families(self, self.tables()[1])
+        except Exception:                                  # noqa: BLE001 - as before: each row reads them
+            families = None
         for r in rows:
             if r.installed or r.verdict in (NO, DISK) or (own is not None and (r.family, r.model) == tuple(own)):
                 continue
             got = 0.0
             if base is not None:
                 try:
-                    folder = self.model_folder(base, r.family, r.model)
+                    folder = self.model_folder_trace(base, r.family, r.model, families)["folder"]
                     if r.family == "hy4-flash":
                         from strata_control import hy4_family
                         got = sum(f.stat().st_size for f in folder.glob("*.strata")
@@ -684,17 +688,19 @@ class Catalog:
         only in case is found (#3996). When none exists yet it is setup's own name, because that is where the download will go."""
         return self.model_folder_trace(base, family, model)["folder"]
 
-    def model_folder_trace(self, base: Path, family: str, model: str) -> dict:
+    def model_folder_trace(self, base: Path, family: str, model: str, all_families: dict | None = None) -> dict:
         """model_folder's lookup with its steps (#4887, `strata models explain`): {"folder", "rule", "tried": [{"path", "rule", "exists"}]}. rule: "exact" (setup's
-        spelling), "lower" (the run-config tag), "case" (a folder that differs only in letter case) or "fallback" (none is there: setup's spelling, where a download goes)."""
-        _m, families, _c, _s = self.tables()
-        all_families = _merge_families(self, families)
+        spelling), "lower" (the run-config tag), "case" (a folder that differs only in letter case) or "fallback" (none is there: setup's spelling, where a download goes).
+        `all_families`: the merged family tables when the caller has them already (apply_disk, for every row)."""
+        if all_families is None:
+            _m, families, _c, _s = self.tables()
+            all_families = _merge_families(self, families)
         models = Path(base) / "models"
         if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
         own = models / (all_families[family].get("tag", "") + model)
-        lower = models / self.tag_of(family, model)
+        lower = models / (all_families[family].get("tag", "") + model).lower()     # tag_of's name, from the tables already read
         tried = []
         for candidate, rule in ((own, "exact"), (lower, "lower")):
             if any(t["path"] == candidate for t in tried):
@@ -861,7 +867,7 @@ class Catalog:
 
     def installed_config(self, tag: str, *, vision: str | None = None) -> Path | None:
         legacy = f"strata-{tag.lower()}.json"
-        prefix = "linux-" if sys.platform.startswith("linux") else ""
+        prefix = "linux-" if sys.platform.startswith("linux") and os.environ.get("STRATA_DUAL_BOOT") != "0" else ""   # setup.py DUAL_BOOT
         stem = f"strata-{prefix}{tag.lower()}"
         plain = f"{stem}.json"
         pictures, text = f"{stem}-vision.json", f"{stem}-novision.json"

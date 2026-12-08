@@ -10591,7 +10591,7 @@ def start_model(cfg: dict, tok, lazy: bool = False, *, offline: bool = False):
         print("the vision encoder starts with the first picture (elastic) ..." if vcfg.get("elastic") is True else
               "loading the vision encoder ..." if not lazy else
               "vision encoder unloaded; it starts with the model ...", flush=True)
-        vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+        vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
                         env=vision_env(cfg, env), lazy=lazy)
     print("model unloaded; the first request loads it ..." if lazy else
           "loading the model (the first start takes a minute or two) ...", flush=True)

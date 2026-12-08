@@ -27,7 +27,7 @@ EDITABLE = [
     ("reasoning_budget_tokens", "int>=0", "Cap the thinking of every request at this many tokens (0 or empty: no cap)"),
     ("fit_max_tokens", "bool", "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
     ("drop_oldest", "bool", "Leave out a conversation's oldest turns when it no longer fits the context, instead of "
-                            "answering 400 (the system prompt and the last turn stay)"),
+                            "a 400 (the system prompt and the last turn stay)"),
     ("truncate_middle", "bool", "Trim the middle of an oversized text prompt, keeping its beginning and ending"),
     ("preserve_thinking", "bool", "Keep the thinking of earlier turns in the prompt (templates that support it: "
                                   "Qwen3.6, Ornith, Tiel Coder)"),
@@ -45,7 +45,7 @@ EDITABLE = [
     ("engine_silence_s", "num>=0", "End a request when the engine says nothing for this long (default 300 s, 0 = wait)"),
     ("api_monitor", "bool", "Keep the last 100 requests' prompts and answers in memory for /api-monitor"),
     ("switch_on_request", "bool", "List every installed model in /v1/models and load the one a request names, the "
-                                  "loaded one stopped first (#38; read from the config the server starts with)"),
+                                  "loaded one stopped first (#38; read when the server starts)"),
     ("open_browser", "bool", "Open the chat page in the browser when the model is ready"),
     ("vram_reserve_mib", ("arg", "--vram-reserve-mib"),
      "VRAM in MiB the engine leaves free for other programs (engine default 700)"),

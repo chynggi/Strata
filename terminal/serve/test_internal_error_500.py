@@ -4,6 +4,7 @@ left (ConnectionError) is still re-raised, and an answer already begun is not re
 
     python -m serve.test_internal_error_500
 """
+import contextlib
 import unittest
 from types import SimpleNamespace
 
@@ -11,9 +12,12 @@ import serve.server as server
 
 
 def handler(raise_this, answer_started=False):
-    svc = SimpleNamespace(begin_request=lambda path, req: None, drop_embeddings=lambda: None, reserve_inference=lambda: True, release_inference=lambda: None)
+    svc = SimpleNamespace(begin_request=lambda path, req: None, drop_embeddings=lambda: None, reserve_inference=lambda: True, release_inference=lambda: None,
+                          use_model=lambda name, cancel=None: contextlib.nullcontext())   # fork #38: a request holds its model
     H = server.make_handler(svc)
     h = H.__new__(H)
+    h._watch_client = lambda cancel: None                       # fork: the client is watched from the model hold on (no socket here)
+    h.held = contextlib.ExitStack()                             # fork: what handle_one_request() gives each request
     h.path = "/v1/chat/completions"
     h.record, h.watch_done, h.answer_started = None, None, answer_started
     h._authorized = lambda: True

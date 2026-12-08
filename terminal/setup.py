@@ -162,7 +162,6 @@ HF_REVISIONS.update({
     "mradermacher/Qwen3.8-Flash-Next-Uncensored-i1-GGUF": "27694ee82244cdac3539501330e9bbde98d5d8b8",  # 2026-08-29
     "mradermacher/Qwen3.8-Flash-Next-Uncensored-GGUF": "61f739cd47b26ba67764deb28c99c92501892e26",     # 2026-08-28
     "0bserverx/RVN-Qwen3.8-Flash-Next-Abliterated-Uncensored-GGUF": "75358160c1d7152de10e43611c5e0be25d8e4638",  # 2026-09-01
-    "unsloth/Qwen4-35B-A3B-GGUF": "85a51187d937d87d799be9a10fa30732ee31432c",                                    # 2026-12-04
 })
 
 
@@ -892,16 +891,6 @@ FAMILIES = {
               "tag": "nvfp4-", "name": "qwen3.8-flash-next-nvfp4", "ready": True,
               "mmproj_hf": hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"), "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
               "mmproj_sha256": (907543008, "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0")},
-    # Qwen4-35B-A3B (qwen4exp, geometry q4_lite: 40L, hidden 2048, 16:2 heads, 256 experts top-8, ff 512, hc_lr 256):
-    # runs on the q4_lite shape engine (strata compiled with -DSTRATA_GEOMETRY=q4_lite).
-    "qwen4": {"title": "Qwen4-35B-A3B", "by": "Qwen; Unsloth's 2- to 8-bit quantizations",
-              "about": "Qwen4 35B-A3B (1M context, vision, 256 experts top-8) on the q4_lite shape engine",
-              "hf": hf("unsloth/Qwen4-35B-A3B-GGUF") + "{q}/",
-              "file": "Qwen4-35B-A3B-{q}-0000{i}-of-00002.gguf", "shards": 2, "tag": "qwen4-",
-              "name": "qwen4-35b-a3b", "shape": "q4_lite", "mtp": False,
-              "sizes": ("UD-Q4_K_XL", "UD-Q3_K_XL", "UD-Q2_K_XL", "UD-IQ4_XS", "UD-IQ2_XS", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0"),
-              "mmproj_hf": hf("unsloth/Qwen4-35B-A3B-GGUF"), "mmproj": "mmproj-BF16.gguf",
-              "vision": True, "pack_args": ["--compat-bf16"]},
     # GLM 5.3 Flash: another architecture (llama.cpp's glm5-next), run by strata-poly from its one GGUF - no pack,
     # no image encoder.  "engine": its setup is poly_setup, not main()'s steps (docs/GLM.md).  "draft": the model's
     # draft block in the data folder, one for every size whose file has none (tools/glm_draft_fetch.py)
@@ -1535,22 +1524,29 @@ VEXE = "strata-vision.exe" if WIN else "strata-vision"
 # packs and the MTP draft layer are data and stay shared between the two.
 # Functions, not constants: they follow ROOT, which the tests point at a temporary folder (a constant kept the real
 # engine/ there, and the tests' fake engines overwrote it).
+# The fork's dual-boot layout (docs/FORK.md): on Linux the engines, build trees and run configs carry a "linux" mark, so a folder
+# shared with Windows keeps each system's own.  STRATA_DUAL_BOOT=0 turns the mark off (upstream's names on every system); the tests
+# set it (conftest.py), so upstream's tests find the files they write.
+DUAL_BOOT = not WIN and os.environ.get("STRATA_DUAL_BOOT") != "0"
+OS_SUFFIX = "-linux" if DUAL_BOOT else ""
+
+
 # toolkit 12 is upstream's experimental CUDA 12 engine (ENGINE12_DIR), 13 the normal one: each OS keeps its own
 def engine_dir(toolkit=13) -> Path:
     """The folder of the engine a model runs: engine/ (CUDA 13, or HIP), engine-cuda12/ (the experimental one); a
     dual-boot folder keeps each OS's own (engine-linux/, engine-cuda12-linux/)."""
-    return ROOT / ((ENGINE12_DIR if int(toolkit) == 12 else "engine") + ("" if WIN else "-linux"))
+    return ROOT / ((ENGINE12_DIR if int(toolkit) == 12 else "engine") + OS_SUFFIX)
 
 
 def build_dir(toolkit=13) -> Path:
-    return ROOT / (("build-cuda12" if int(toolkit) == 12 else "build") + ("" if WIN else "-linux"))
+    return ROOT / (("build-cuda12" if int(toolkit) == 12 else "build") + OS_SUFFIX)
 
 
 def vision_build_dir(toolkit=13) -> Path:
-    return ROOT / (("build-vision-cuda12" if int(toolkit) == 12 else "build-vision") + ("" if WIN else "-linux"))
+    return ROOT / (("build-vision-cuda12" if int(toolkit) == 12 else "build-vision") + OS_SUFFIX)
 
 
-CFG_PREFIX = "" if WIN else "linux-"                 # strata-<prefix><tag>.json and .log
+CFG_PREFIX = "linux-" if DUAL_BOOT else ""           # strata-<prefix><tag>.json and .log
 
 HVEXE = "strata-vision-hip.exe" if WIN else "strata-vision-hip"     # AMD: the picture reader on the GPU (tools/vision, STRATA_VISION_HIP)
 # The engine of GLM 5.3 Flash and of the models that are read from one GGUF (docs/BACKENDS.md), in a folder of its
@@ -1568,7 +1564,7 @@ POLY_ASSET = "strata-poly-windows-x64-{src}.zip"
 # A model of strata-poly that reads pictures has its image encoder on the GPU from this much VRAM (GiB), and on the
 # CPU below it: the encoder holds 1.6 to 2.4 GB there, which a smaller card needs for the model
 POLY_VISION_GPU_GB = 15.5
-ENGINE_POLY_DIR = "engine-poly" + ("" if WIN else "-linux")   # dual-boot: each OS its own, as engine_dir()
+ENGINE_POLY_DIR = "engine-poly" + OS_SUFFIX         # dual-boot: each OS its own, as engine_dir()
 OLD_POLY_EXE = "strata-glm.exe" if WIN else "strata-glm"
 OLD_ENGINE_POLY_DIR = "engine-glm"
 POLY_CONTEXTS = [8192, 32768, 65536, 131072]
@@ -6860,7 +6856,7 @@ def rocm_root(archs):
     # the module, not .venv/bin/rocm-sdk: pip's script names this venv's Python by its path, and stops working when the
     # Strata folder is moved (issue 78's cmake); the venv's Python itself still runs
     root = Path(out([sys.executable, "-m", "rocm_sdk", "path", "--root"]).strip())
-    if not (root / "llvm" / "bin" / "clang++").exists():
+    if not rocm_clang(root).exists():
         fail(f"ROCm was installed but its compiler is missing ({root})",
              f"remove {stamp} and run this again; or install ROCm 7 system-wide")
     # the card family's libraries only (gfx120X-all -> _rocm_sdk_libraries_gfx120X_all): another family's
@@ -9243,6 +9239,11 @@ def write_setup_config(cfg_path: Path, cfg: dict, source: Path | None = None, ex
     if SHAPE_ENGINE.get("title") and SHAPE_ENGINE.get("shape") and engine_component.reference_component(cfg.get("exe")) == "strata-" + SHAPE_ENGINE["shape"].replace("_", "-"):
         cfg["shape_title"] = SHAPE_ENGINE["title"]                  # the engine's refusal at a start names the model, not the geometry (strata_control/shape_engine.py)
     old_path = cfg_path if cfg_path.is_file() else source
+    if old_path is None and (m := re.fullmatch(r"strata-(linux-)?(.+)-(?:no)?vision\.json", cfg_path.name)):
+        # fork: strata-<prefix><tag>-vision|novision.json; the same model's config under upstream's name, strata-<prefix><tag>.json
+        # (the prefix kept: in a dual-boot folder strata-<tag>.json is Windows'), is the one to carry the person's settings over from
+        legacy = cfg_path.with_name(f"strata-{m.group(1) or ''}{m.group(2)}.json")
+        old_path = legacy if legacy.is_file() else None
     old = None
     if old_path is not None and old_path.is_file():
         try:
@@ -9590,7 +9591,7 @@ def installed_configs():
     among them (this Strata does not run, check, tune or rewrite it: retired_configs, strata_control/retired.py)."""
     from strata_control import retired
     all_cfgs = [p for p in model_config_files(home()) if model_config(p) and not retired.config_file_reason(p)]  # #549: a strata-*.json that is no model config is skipped
-    mine = [p for p in all_cfgs if p.name.startswith("strata-linux-") == (not WIN)]
+    mine = [p for p in all_cfgs if p.name.startswith("strata-linux-") == DUAL_BOOT]
     return sorted(mine, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
@@ -11180,7 +11181,7 @@ def build_engine_poly_hip(gpu, llama, portable=False) -> Path:
                 ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
                  f"-DSTRATA_PORTABLE={'ON' if portable else 'OFF'}",
                  "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
-                 f"-DCMAKE_HIP_COMPILER={root / 'llvm' / 'bin' / 'clang++'}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                 f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                  "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
                  f'-DCMAKE_HIP_FLAGS=--rocm-path="{root}" --rocm-device-lib-path="{bitcode}"',
                  "-DSTRATA_BUILD_POLY=ON", f"-DSTRATA_GGML_DIR={llama}"], None, "")
@@ -16453,7 +16454,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     special_families = {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}
     ap.add_argument("--family", choices=list(FAMILIES) + list(special_families),
-                    help="qwen = Qwen3.8-Flash-Next, qwen4 = Qwen4-35B-A3B (q4_lite shape engine), qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
+                    help="qwen = Qwen3.8-Flash-Next, qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), hy4-flash = Tencent Hy4-Flash (SQ-64 / SQ-96 / SQ-128), "
                          "ornith-native = native Ornith-1.5-35B-A3B, inkling-2-mini = Thinking Machines Inkling-2-Mini (SQ-20 / SQ-15 / SQ-10 / GSQ-RCO-IQ3_S / UD-Q4_K_XL), "
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "

@@ -5,6 +5,7 @@
 #endif
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>   // the range-for over {..} lists below: MSVC needs it named (C3312)
 
 using strata::Sm120Sku;
 using strata::nv8211_rule;

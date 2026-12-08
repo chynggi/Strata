@@ -10,7 +10,7 @@ import os
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2] / 'engine'   # the engine sources moved to engine/ in 0.2.16
 KERNEL = ROOT / 'src/kernels/cuda'
 META = json.loads((KERNEL / 'gdn_mma_provenance.json').read_text())
 

@@ -476,6 +476,7 @@ class Catalog(unittest.TestCase):
             fake = mock.Mock()
             fake.components_dir = None
             fake.feed = "/feed"
+            fake.checkout_shape_engine.return_value = None   # fork: no engine built in this checkout
             fake.is_qwen4.return_value = True
             fake.s = mock.Mock(model="Compact")
             fake.model_title.return_value = "Qwen Qwen4-35B-A3B"

@@ -95,6 +95,9 @@ class EngineStep(base.Base):
         super().setUp()
         feed_models.apply(self.setup, base.parsed(clean(shaped())), None)
         self.addCleanup(self.setup.SHAPE_ENGINE.clear)
+        local = mock.patch.object(shape_engine, "checkout_cuda_build", return_value=None)   # fork: an engine-<shape>/ built in this checkout is not the test's
+        local.start()
+        self.addCleanup(local.stop)
 
     def test_the_run_config_names_the_shape_engine_only_for_a_model_of_that_shape(self):
         self.assertEqual(self.setup.engine_exe(Path("engine")), "component:strata-engine" if self.setup.CONTROL else str(Path("engine") / self.setup.EXE))
@@ -171,6 +174,7 @@ class Launch(unittest.TestCase):
         fake.s.family = "q4lite-test"
         fake.catalog.strata.setup_module.return_value = mock.Mock(FAMILIES=families)
         fake.multi_file.return_value = False
+        fake.checkout_shape_engine.return_value = None   # fork: no engine built in this checkout (the feed's is used)
         return R, fake
 
     def test_model_shape_reads_the_family_entry(self):

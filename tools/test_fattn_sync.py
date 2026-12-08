@@ -22,7 +22,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1] / "engine"      # the engine sources moved to engine/ in 0.2.16
 COPY = ROOT / "src/poly/fattn_mma.cuh"
 PATCH = ROOT / "src/poly/fattn_mma.patch"
 

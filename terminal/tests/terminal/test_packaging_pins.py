@@ -125,7 +125,7 @@ class Launchers(unittest.TestCase):
         bat = (ROOT.parent / "START-HERE.bat").read_text(encoding="utf-8")
         self.assertLess(bat.index('if exist "python\\python.exe" goto bundled'), bat.index("call :findpy"))
         sh = (ROOT.parent / "setup.sh").read_text(encoding="utf-8")
-        self.assertLess(sh.index("exec python/bin/python3"), sh.index("if [ ! -x .venv/bin/python ]"))
+        self.assertLess(sh.index("exec python/bin/python3"), sh.index("if [ ! -x .venv-linux/bin/python ]"))   # fork: .venv-linux (dual boot, docs/FORK.md)
 
 
 if __name__ == "__main__":

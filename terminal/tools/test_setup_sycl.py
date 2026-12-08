@@ -109,6 +109,9 @@ class CMakeOption(unittest.TestCase):
 
 class SyclVersion(unittest.TestCase):
     def setUp(self):
+        engine = str(ROOT.parent / "engine")             # engine/sycl/setup_intel.py; without this the import worked only after another file put it on the path
+        if engine not in sys.path:
+            sys.path.insert(0, engine)
         from sycl import setup_intel
         self.mod = setup_intel
 

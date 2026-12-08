@@ -39,7 +39,7 @@ cmake -S engine -B terminal/build-q4-lite -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build terminal/build-q4-lite --target strata
 ```
 
-Setup supports `--family qwen4` (Unsloth's `unsloth/Qwen4-35B-A3B-GGUF`) and local builds via `shape_engine.checkout_cuda_build`.
+Setup supports `--family qwen4-35b-a3b` (upstream's family; it includes Unsloth's `unsloth/Qwen4-35B-A3B-GGUF` sizes) and local builds via `shape_engine.checkout_cuda_build`.
 
 ## Measured performance
 

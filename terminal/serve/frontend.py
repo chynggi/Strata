@@ -3645,7 +3645,10 @@ class Ling32OutputParser(OutputParser):
     rules, recovery) is OutputParser's.  Thinking ON ends the prompt with `<think>`, so the reply starts in the reasoning state (`thinking=True`); OFF starts in the answer."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 call_format: str = "function", opened: bool = False):
+        # The fork's server passes call_format / opened to every parser; the dialect supplies Ling's own markup and
+        # reasoning boundaries, so they are accepted and not passed on (as for Hy4).
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
                          declared_only=declared_only, deferred=deferred)
         from serve import ling32_dialect

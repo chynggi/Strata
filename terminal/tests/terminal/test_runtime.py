@@ -251,7 +251,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(preview["plan"]["would_start"])
         self.assertEqual(runtime.status("local")["state"], "stopped")
-        start_params = {"wait_s": 10, "shutdown_timeout_s": 2,
+        start_params = {"wait_s": 60, "shutdown_timeout_s": 2,       # the wait ends at ready: 10 s was too short for a busy runner (tools/check --workers)
                         "if_profile_revision": preview["plan"]["launch"]["profile_revision"],
                         "if_source_sha256": preview["plan"]["source_sha256"]}
         self.assertEqual(preview["plan"]["source_sha256"], hashlib.sha256(self.config.read_bytes()).hexdigest())

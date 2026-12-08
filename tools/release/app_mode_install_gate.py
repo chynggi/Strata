@@ -399,7 +399,7 @@ def stage_config_ready(S, root: Path) -> None:
             pack.mkdir(parents=True)
             args = Q.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, ctx=131072)
             cfg = {"exe": sys.executable, "args": args, "port": 8080, "model_name": Q.model_key(build), "arch": Q.ARCH}
-            (state / f"strata-{Q.model_key(build)}.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (state / f"strata-{M.CFG_PREFIX}{Q.model_key(build)}.json").write_text(json.dumps(cfg), encoding="utf-8")   # fork: this OS's name (dual boot)
             s = M.Strata(state, root)
             desc = s.describe_config(s.configs()[0])
             if desc["ready"]:

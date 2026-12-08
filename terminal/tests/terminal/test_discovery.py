@@ -148,7 +148,8 @@ class GuiLayout(unittest.TestCase):
 
         cat = self.catalog()
         for platform, prefix in (("win32", ""), ("linux", "linux-")):
-            with self.subTest(platform=platform), patch("strata_cli.launch.catalog.sys.platform", platform):
+            with self.subTest(platform=platform), patch("strata_cli.launch.catalog.sys.platform", platform), \
+                    patch.dict("os.environ", {"STRATA_DUAL_BOOT": "1"}):      # the dual-boot names themselves (conftest.py turns them off)
                 stem = f"strata-{prefix}gyro-gyro-s"
                 vision = self.install / f"{stem}-vision.json"
                 text = self.install / f"{stem}-novision.json"

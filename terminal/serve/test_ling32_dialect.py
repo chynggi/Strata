@@ -79,7 +79,8 @@ class DialectTest(unittest.TestCase):
 
 class ParserTest(unittest.TestCase):
     def parse(self, text, *, thinking, size=3, tools=WEATHER):
-        p = Ling32OutputParser(thinking=thinking, tools=[t["function"] for t in tools], stream_tools=True, recover=True)
+        p = Ling32OutputParser(thinking=thinking, tools=[t["function"] for t in tools], stream_tools=True, recover=True,
+                               call_format="function", opened=False)   # the keywords Service._run() passes every parser
         events = []
         for i in range(0, len(text), size):
             events += p.feed(text[i:i + size])

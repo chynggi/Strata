@@ -36,7 +36,9 @@ class Gfx906CMake(unittest.TestCase):
         self.assertIn("target_sources(strata_pf_own PRIVATE src/prefill/moe_p1a.cu)", block)
         tail = HIP_TEXT[HIP_TEXT.index("# HIP gfx906: every CUDA source"):]
         self.assertIn("set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)", tail)
-        self.assertNotIn("strata_mmq", TEXT.replace("strata_mmq_ids", ""))
+        # fork: strata-poly's section names llama.cpp's MMQ sources (_strata_mmq, STRATA_BUILD_POLY); no strata_mmq target is built or linked
+        self.assertNotRegex(TEXT, r"add_library\(\s*strata_mmq\b")
+        self.assertNotRegex(TEXT, r"target_link_libraries\([^)]*\sstrata_mmq[\s)]")
 
 if __name__ == "__main__":
     unittest.main()

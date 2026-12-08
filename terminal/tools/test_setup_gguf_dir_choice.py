@@ -97,7 +97,8 @@ class Wiring(unittest.TestCase):
 
     def test_the_answer_is_said_in_one_line(self):
         text = (ROOT / "setup.py").read_text(encoding="utf-8")
-        self.assertIn("are {FAMILIES[a.family]['title']} {a.model}: using them (no question to answer).", text)
+        # fork: the title is looked up in every family table (own-path, Hy4, Inkling too), not only FAMILIES
+        self.assertIn("are {_named_fam.get('title', a.family)} {a.model}: using them (no question to answer).", text)
 
 
 if __name__ == "__main__":

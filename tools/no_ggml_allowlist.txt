@@ -12,6 +12,9 @@ engine/metal/src/ref_quant.cpp
 engine/metal/src/ref_quant.h
 engine/src/kernels/bf16_bits_test.cpp
 engine/src/kernels/cuda/dequant_bf16.cu
+engine/src/kernels/cuda/gdn_mma.cu
+engine/src/kernels/cuda/gdn_mma.cuh
+engine/src/kernels/cuda/gdn_mma_helpers.cuh
 engine/src/kernels/cuda/iq_kernels.cu
 engine/src/kernels/cuda/native_bf16.cu
 engine/src/kernels/cuda/native_flash_attn.cu
@@ -32,6 +35,7 @@ engine/src/kernels/cuda/sampler.cu
 engine/src/kernels/dequant_s2_parity.cpp
 engine/src/kernels/quantize_act_parity.cpp
 engine/src/kernels/rope_parity.cpp
+engine/src/poly/fattn_mma_d256.cuh
 engine/src/prefill/kernels.cu
 engine/src/quant/act_ref.cpp
 engine/src/quant/arm/arm_dots.inc

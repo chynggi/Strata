@@ -491,9 +491,10 @@ class Install(FakeRoot):
         self.assertEqual((p["family"], p["model"], p["context"], p["images"]), ("glm", "3.0BIT", 32768, "no"))
         self.assertIn("--family glm --model 3.0BIT --context 32768 --vision no", p["setup_command"])
         self.assertNotIn("--experimental-speed-projection", p["setup_command"])
-        res, err = self.call("strata_install", {"family": "glm", "vision": "yes"})
-        self.assertTrue(err)
-        self.assertIn("images are not available", res["error"])
+        res, err = self.call("strata_install", {"family": "glm", "vision": "yes"})   # upstream 2a9837740: pictures off, silently
+        self.assertFalse(err, res)
+        self.assertEqual(res["plan"]["images"], "no")
+        self.assertIn("--vision no", res["plan"]["setup_command"])
 
     def test_a_family_with_sizes_of_its_own(self):
         """Qwen3.6 (strata-poly), Ornith 1.5 and Gemma 4: three sizes each, two families' of the same names; a 32 GB PC with an
@@ -1478,7 +1479,9 @@ class LocalFilesOnDiskTest(unittest.TestCase):
         if M.WIN:
             subprocess.run(["fsutil", "sparse", "setflag", str(path)], capture_output=True)
         with open(path, "r+b") as f:
-            f.truncate(size)
+            if size > 0:                           # a seek and one byte, not truncate(): Windows fills a truncate()d sparse file with zeros
+                f.seek(size - 1)                   # on disk (19.4 GB took 34 s here, 2026-12-09); the seek leaves the gap unwritten
+                f.write(b"\0")
 
     def test_sqv2_20_recognized_without_run_config(self):
         from strata_control import inkling_family

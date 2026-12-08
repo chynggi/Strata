@@ -1250,20 +1250,30 @@ class Host:
     def _port_let_go(self, wait: float) -> bool:
         """True once nothing answers on the server's port (checked for up to `wait` seconds); False while something still listens, or when the port is not known."""
         try:
-            host = self.args[self.args.index("--host") + 1]
+            bound = self.args[self.args.index("--host") + 1]
             port = int(self.args[self.args.index("--port") + 1])
-            host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+            host = "127.0.0.1" if bound in ("0.0.0.0", "::", "") else bound
         except (ValueError, IndexError, TypeError):
             return False
         end = time.monotonic() + wait
         while True:
-            try:
-                with socket.create_connection((host, port), timeout=1.0):
+            if WINDOWS:
+                # Windows answers a connect to a free port only after ~2 s (it retries the SYN), past the probe's timeout below, and refuses
+                # one to a full backlog the same way: whether the server's own address can be bound again tells the two apart.
+                try:
+                    with socket.socket(socket.AF_INET6 if ":" in bound else socket.AF_INET) as s:
+                        s.bind((bound or "0.0.0.0", port))
+                    return True
+                except OSError:
                     pass
-            except TimeoutError:                             # something holds the port but does not answer (a full backlog): it is not let go
-                pass
-            except OSError:
-                return True
+            else:
+                try:
+                    with socket.create_connection((host, port), timeout=1.0):
+                        pass
+                except TimeoutError:                         # something holds the port but does not answer (a full backlog): it is not let go
+                    pass
+                except OSError:
+                    return True
             if time.monotonic() >= end:
                 return False
             time.sleep(0.25)

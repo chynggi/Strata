@@ -1753,6 +1753,7 @@ class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
+    quota, cgroup = False, None                         # set in __init__; a sampler built without it has no container limit
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
@@ -1870,7 +1871,7 @@ class Telemetry:
             s["ram_used"], s["ram_total"] = self.fallback.ram()
         if self.quota:
             s["cpu"] = self.cgroup.cpu()
-        if self.cgroup.mem and s.get("ram_total") and self.cgroup.mem < s["ram_total"]:
+        if self.cgroup and self.cgroup.mem and s.get("ram_total") and self.cgroup.mem < s["ram_total"]:
             used = self.cgroup.ram_used()
             if used is not None:
                 s["ram_used"], s["ram_total"] = used, self.cgroup.mem

@@ -405,12 +405,14 @@ class OnRequest(unittest.TestCase):
     def test_off_everything_is_as_before(self):
         """Without the key, only the current model and its aliases are listed, and it answers any name."""
         context_fields = dict.fromkeys(("max_model_len", "context_length", "max_context_length"), 4096)
+        context_fields["limit"] = {"context": 4096, "output": 4088}                 # upstream f5ab600d5: the answer cap
         metadata = {"created": int(self.svc.started_at), "owned_by": "strata"}
+        meta = {"n_ctx": 4096, "llamaswap": {"max_output_tokens": 4088}}
         loaded = {"object": "list", "data": [
-            {"id": "alpha", "object": "model", "status": {"value": "loaded"}, "meta": {"n_ctx": 4096},
+            {"id": "alpha", "object": "model", "status": {"value": "loaded"}, "meta": meta,
              **metadata, **context_fields,
              "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}, "aliases": ["a1"]},
-            {"id": "a1", "object": "model", "status": {"value": "loaded"}, "meta": {"n_ctx": 4096},
+            {"id": "a1", "object": "model", "status": {"value": "loaded"}, "meta": meta,
              **metadata, **context_fields,
              "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}, "aliases": ["a1"],
              "alias_of": "alpha"}]}

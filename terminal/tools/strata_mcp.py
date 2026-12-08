@@ -59,9 +59,11 @@ DEFAULT_PORT = 8080
 STATE_DIR = ".strata-mcp"                             # in the Strata folder (git-ignored)
 # The fork's dual-boot layout (docs/FORK.md, setup.py's engine_dir / CFG_PREFIX): Linux keeps its own environment,
 # engine and run configs (strata-linux-<tag>-vision|novision.json), so one folder serves both systems.
+# STRATA_DUAL_BOOT=0 (the tests: conftest.py) turns the engine and config marks off, as setup.py's DUAL_BOOT; setup.sh still makes .venv-linux.
 VENV = ".venv" if WIN else ".venv-linux"
-ENGINE = "engine" if WIN else "engine-linux"
-CFG_PREFIX = "" if WIN else "linux-"
+DUAL_BOOT = not WIN and os.environ.get("STRATA_DUAL_BOOT") != "0"
+ENGINE = "engine-linux" if DUAL_BOOT else "engine"
+CFG_PREFIX = "linux-" if DUAL_BOOT else ""
 
 # What setup.py offers, used only when setup.py cannot be imported (the numbers are setup's MODELS / FAMILIES /
 # CONTEXTS; tools/test_strata_mcp.py checks they still match).
@@ -1272,6 +1274,8 @@ class Strata:
 
     def _candidate_models_dirs(self) -> list[Path]:
         """Folders that hold per-family or per-model subdirs (<data_dir>/models, <data_dir>/Models, STRATA_MODELS_DIR)."""
+        if getattr(self, "_dirs_memo", None) is not None:  # inside model_table: found once for the table
+            return list(self._dirs_memo)
         out: list[Path] = []
         seen: set[str] = set()
 
@@ -1394,7 +1398,7 @@ class Strata:
         settings the server keeps beside each one (strata-<tag>.shared-settings.json)."""
         # #346: the chat settings file the server keeps beside each one is no config
         mine = [p for p in self.root.glob("strata-*.json") if not p.name.endswith(".shared-settings.json")
-                and p.name.startswith("strata-linux-") == (not WIN)]
+                and p.name.startswith("strata-linux-") == DUAL_BOOT]
         return sorted(mine, key=lambda p: p.stat().st_mtime, reverse=True)
 
     @staticmethod
@@ -2273,6 +2277,20 @@ class Strata:
                 "download_gb": models[model]["download_gb"], "why": why, "notes": notes, "setup_command": cmd}
 
     def model_table(self, hw: dict | None) -> list:
+        # The models folders are found once for the whole table, not once per size: each look reads the settings file (data_dir),
+        # and one `strata launch --plan` test made 16 tables and 1,568 such reads, 2.5 s of its 13 s (2026-12-09).
+        if getattr(self, "_dirs_memo", None) is not None:
+            return self._model_table(hw)
+        try:
+            self._dirs_memo = self._candidate_models_dirs()
+        except Exception:                                # noqa: BLE001 - as before: each look finds them itself (and says so where it does)
+            return self._model_table(hw)
+        try:
+            return self._model_table(hw)
+        finally:
+            self._dirs_memo = None
+
+    def _model_table(self, hw: dict | None) -> list:
         if (hw or {}).get("mac"):
             return self._mac_model_table(hw)
         models, families, _ctx, _src = self.tables()

@@ -22,6 +22,20 @@ def _fresh_host_memory():
     forget()
 
 @_pytest.fixture(autouse=True)
+def _fresh_template_ids():
+    """The fork's module state in serve/frontend.py: whether tool-call ids reach the chat template, set by a Service built for a
+    strata-poly model (use_template_ids).  A test that built one left it on for the next test in the same process."""
+    try:
+        from serve import frontend
+    except ImportError:
+        yield
+        return
+    frontend.use_template_ids(False)
+    yield
+    frontend.use_template_ids(False)
+
+
+@_pytest.fixture(autouse=True)
 def _no_language_of_the_box():
     """The draft vocabulary follows the computer's languages (strata_control/drafting.py auto_vocab): a test that starts the drafter must not depend on the language, regional format or keyboards of the
     box it runs on (a Windows PC with a Slovenian keyboard layout, a Russian runner). Every test starts on a computer that says no language; the tests about the rule give their own signals."""
@@ -54,6 +68,9 @@ os.environ["XDG_CONFIG_HOME"] = _home
 os.environ["LOCALAPPDATA"] = _home
 os.environ["XDG_STATE_HOME"] = _home
 os.environ["XDG_DATA_HOME"] = _home
+# The fork's dual-boot names on Linux (strata-linux-<tag>.json, engine-linux/: setup.py DUAL_BOOT) are off for the run, child processes
+# included: upstream's tests write and look for strata-<tag>.json and engine/. The fork's own layout tests turn them on themselves.
+os.environ["STRATA_DUAL_BOOT"] = "0"
 # Run from PowerShell 7 (GitHub's Windows runners), PSModulePath names PowerShell 7's module folders first: a Windows PowerShell 5.1 child that a
 # test starts (install.ps1, fetch-node.ps1) then finds their Microsoft.PowerShell.Utility/Security and cannot load them ("Get-FileHash is not
 # recognized"). Keep only the folders that are not PowerShell 7's, as in a Windows PowerShell or cmd window.

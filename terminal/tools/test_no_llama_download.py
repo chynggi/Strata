@@ -34,8 +34,8 @@ class NoLlamaDownload(unittest.TestCase):
 
     def test_setup_has_no_llama_cpp_zip_and_the_vendored_trees_are_the_defaults(self):
         import setup
-        self.assertFalse(hasattr(setup, "LLAMA_CPP_ZIP"))
-        self.assertIsNone(setup.get_llama_cpp())
+        # fork: LLAMA_CPP_ZIP and get_llama_cpp() stay for strata-poly, whose build needs a full llama.cpp (STRATA_BUILD_POLY, AGENTS.md):
+        # get_llama_cpp() fetches it, so it is not called here; the Strata engine's own trees are still the defaults (below)
         self.assertFalse(hasattr(setup, "VENDORED_LLAMA"))    # engine/third_party/strata-llama was deleted
         self.assertFalse(hasattr(setup, "vision_llama"))     # 0.2.16: no reader build points at a llama.cpp tree
         self.assertFalse(hasattr(setup, "ggml_defs"))

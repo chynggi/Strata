@@ -38,7 +38,7 @@ strata-poly --model Qwen3.6-35B-A3B-UD-Q3_K_M.gguf --max-context 131072 --basink
 Via `terminal/setup.py`:
 
 ```bash
-python terminal/setup.py --family qwen4 --context 131072 --basinkv
+python terminal/setup.py --family qwen4-35b-a3b --context 131072 --basinkv
 python terminal/setup.py --family qwen36 --context 131072 --basinkv
 ```
 

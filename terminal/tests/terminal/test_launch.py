@@ -110,6 +110,7 @@ class CatalogRules(unittest.TestCase):
             models, families, contexts, source = cat.tables()
             self.assertEqual(source, "setup.py")                       # the same tables setup.py and the app read
             own = cat.strata.own_families()                # #5869: Qwen3.6's sizes are its own table's (a size name can repeat across families)
+            own = {**own, **{f: d for f, d in families.items() if d.get("models") or d.get("sizes")}}   # fork: a family with its own size table (strata_mcp size_table)
             sizes = {(f["family"], s["model"]): s for f in cat.strata.model_table(cat.hardware()) for s in f["sizes"]}
             for r in rows:
                 want = sizes[(r.family, r.model)]["download_gb"] if r.family in own else models[r.model]["download_gb"]

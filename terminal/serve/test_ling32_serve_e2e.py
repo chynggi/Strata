@@ -163,6 +163,8 @@ class Harness:
 
     def __exit__(self, *_exc):
         if self.proc is not None and self.proc.poll() is None:
+            if os.name == "nt":                      # the mock engine runs under a .bat: end the whole tree, or it holds gens.log open past the temp folder's removal
+                subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.proc.terminate()
             try:
                 self.proc.wait(timeout=5)

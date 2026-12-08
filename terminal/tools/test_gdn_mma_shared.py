@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2] / 'engine'   # the engine sources moved to engine/ in 0.2.16
 
 
 class SharedGdnBoundary(unittest.TestCase):

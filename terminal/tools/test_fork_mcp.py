@@ -28,6 +28,14 @@ OTHER = "linux-" if M.WIN else ""                     # the other system's confi
 
 class ForkLayout(unittest.TestCase):
     def setUp(self):
+        # this file tests the dual-boot layout itself: on, whatever STRATA_DUAL_BOOT the run has (conftest.py turns it off)
+        from unittest import mock
+        dual = not M.WIN
+        for name, value in (("DUAL_BOOT", dual), ("ENGINE", "engine-linux" if dual else "engine"),
+                            ("CFG_PREFIX", "linux-" if dual else "")):
+            patcher = mock.patch.object(M, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "Strata"
         self.root.mkdir()
