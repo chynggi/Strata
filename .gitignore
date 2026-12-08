@@ -81,9 +81,11 @@ build-vision-cuda12.bat
 /engine-glm/
 /build-strata-glm.bat
 /terminal/engine-poly/
+/terminal/engine-poly-linux/
 /terminal/build-strata-poly.bat
 /terminal/build-vision-poly.bat
 /terminal/engine-glm/
+/terminal/engine-glm-linux/
 /terminal/build-strata-glm.bat
 /build-release*/
 /terminal/dist/

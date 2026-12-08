@@ -203,16 +203,6 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
             a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
             acc[t] = a;
         }
-    };
-    // STRATA_SMALL_UNR bit 1: unroll one warp's passes over 8 weights per lane, keeping the FMA order.
-    if (fast != 0 && n == 2560) {
-#pragma unroll
-        for (int jj = 0; jj < 10; ++jj) accumulate(lane + 32 * jj);
-    } else if (fast != 0 && n == 2048) {
-#pragma unroll
-        for (int jj = 0; jj < 8; ++jj) accumulate(lane + 32 * jj);
-    } else {
-        for (int j = lane; j < n / 8; j += 32) accumulate(j);
     }
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) {
