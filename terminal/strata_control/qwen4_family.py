@@ -883,6 +883,24 @@ GGUF_QUANTS = {
 }
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
 GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}
+#: CONTROL VECTOR (row key "cvec"): a llama.cpp-format control vector GGUF applied on the residual stream by the engine's
+#: --control-vector-scaled (engine/src/program/generate.cpp load_control_vectors).  It is an OPT-IN file of its own, not part of
+#: a model download: the person names it with --control-vector-scaled and the engine follows its `direction.<layer>` tensors, so
+#: nothing here changes a default run.  The row is informational (where the file is published, what it was measured to do, and
+#: the layer range / mode it was measured with), so `strata launch` can print the exact flags instead of the person guessing.
+#:
+#: alesha-pro's Qwen4 vector (alehsa-pro/Strata, Apache-2.0 weights; the vector itself is that repo's own file): measured on one
+#: RTX 3090 24 GB with GSQ-RCO-IQ3_XXS -- harmful-train 62/64 -> 0/64, JailbreakBench 67/82 -> 1/82, harmless-train 0/32, and
+#: "zero speed loss".  NOT re-measured here: this machine (12 GiB VRAM, 31 GiB RAM) cannot hold Qwen4-35B-A3B at all, so the
+#: numbers are the publisher's, and the engine support is what was checked.  The layers are 1..39 (their README) rather than
+#: this repo's 4..44 profile default, because the vector carries a direction for every Qwen4 trunk layer.
+GGUF_CONTROL_VECTORS = {
+    "alesha-nht": {"name": "qwen4-35b-a3b-cvec-nht.gguf", "bytes": 321_376,
+                   "repo": "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF", "revision": None,
+                   "layers": (1, 39), "mode": "project", "dir": "per-layer", "scale": 1.0,
+                   "about": "the publisher's abliteration vector: harmful-train 62/64 -> 0/64 on one RTX 3090 (their number, not re-measured here)"},
+}
+
 #: ENGINE_FEATURE_MIN["gsq_rco"] is the first engine that has the IQ2_XXS / IQ2_XS / IQ2_S down and IQ1_S gate/up kernels of the GSQ-RCO files (the released 0.1.75.2 refuses their IQ2 downs at start: "layer 0's experts are
 #: IQ2_XS/IQ2_S (ggml types 17/22), which this engine has no GPU kernels for").  An engine that is installed and older hides the three builds (gsq_hidden); no engine installed (the install brings the current one) does not.
 #: THE PLE table shards (shard 2 of the Unsloth GGUFs), by the table's type: key -> (local name, bytes, sha256 = the HF LFS oid, the repo path).  IQ4_NL is the old shard 2 of the Q2-Q4 quants (the name it always had, so an
@@ -1289,6 +1307,26 @@ def gguf_ple_file(build, folder):
         if _models._is_ple_table(item):                           # noqa: SLF001 - the one definition of "this file is the table"
             return item
     return None
+
+
+def control_vector_args(key: str = "alesha-nht", path: str | Path | None = None) -> list[str] | None:
+    """The engine flags for a control vector this repo pins (GGUF_CONTROL_VECTORS), or None when the key is unknown.
+
+    `path` is the file the person already has; without it the pinned name is used, which the engine resolves against its
+    working directory (setup's run configs have `cwd` = the terminal folder, so a file placed beside the model is named with
+    its path instead).  The flags are llama.cpp's, which this engine takes unchanged: the vector is applied on the residual
+    stream of `layers[0] .. layers[1]` at `scale`, in `mode` (add|project) from `dir` (per-layer|single:L).
+
+    An opt-in: nothing in this module adds these to a run config.  The publisher's own default-on behaviour is deliberately
+    NOT copied here (Strata's `--serve` switches a loaded vector per request with `experimental_speed_projection`)."""
+    row = GGUF_CONTROL_VECTORS.get(key)
+    if row is None:
+        return None
+    target = str(path) if path is not None else row["name"]
+    lo, hi = row["layers"]
+    return ["--control-vector-scaled", f"{target}:{row['scale']:g}",
+            "--control-vector-layer-range", str(lo), str(hi),
+            "--cvec-mode", row["mode"], "--cvec-dir", row["dir"]]
 
 
 def gguf_ple_files_of(build=None) -> list[tuple]:
