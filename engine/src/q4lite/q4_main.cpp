@@ -11,10 +11,15 @@
 //   --mtp MTP.strata [--spec K] [--mtp-vocab N (draft head over the first N token ids, default 65536, 0 = all)] [--spec-eager]         speculative decoding (K drafts per round, 1..3, default 2) for --ids ... --gen N (greedy: the ids are the plain greedy ones)
 //   --prompts FILE --gen N [--mtp ...]  one comma-separated id list per line: plain greedy, then (with --mtp) speculative, compared, with tok/s and the acceptance per step
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
+//          --kv-ssd                 3-tier KV cache (VRAM window -> shared RAM L2 -> SSD files; needs --kv int8, CUDA only; off by default)
+//          --kv-ram-mib N           with --kv-ssd: the shared pinned RAM L2 in MiB (2048, at least 64)
+//          --kv-ssd-dir DIR         with --kv-ssd: the folder of the temporary files (default: the OS temporary folder)
+//          --kv-resident N          with --kv-ssd: KV cells of each attention layer kept in VRAM (20480)
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
+#include "q4_attn.hpp"
 #include "q4_bw.hpp"
 #include "q4_dflash2_bw.hpp"
 #include "q4_serve.hpp"
@@ -27,6 +32,7 @@
 #include "strata/core/vmm.hpp"
 #include "q4_kv_elastic.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "q4_mtp_reserve.hpp"
@@ -118,6 +124,12 @@ struct Opts {
     int usage_swaps = 64;               // --usage-swaps N: swaps per round of the runtime expert usage tracking (0 = off)
     std::string usage_profile = "auto"; // --usage-profile PATH|auto|off: the per-user profile of the experts the runs really used (auto: STRATA_HOME/q4lite-usage/<model file>.bin)
     long long ram_budget_mib = -1;      // --ram-budget-mib N: pinned RAM the expert tier may hold; the coldest experts beyond it are read from the model file (the SSD tier). -1 auto: physical RAM less --ram-reserve-mib (2 GiB); 0: no limit
+    // --kv-ssd (q4_attn.hpp attn_set_kv_ssd): the KV cache of the attention layers in a VRAM window + shared RAM L2 + SSD files; off by default
+    bool kv_ssd = false;
+    long long kv_ram_mib = 2048;        // --kv-ram-mib N (at least 64)
+    std::string kv_ssd_dir;             // --kv-ssd-dir DIR ("" = the OS temporary folder)
+    int kv_resident = 0;                // --kv-resident N (0 = 20480 under --kv-ssd)
+    bool kv_ssd_opts_set = false;       // one of the three above was given
 };
 
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
@@ -228,6 +240,10 @@ bool parse_args(int argc, char** argv, Opts& o) {
             else if (v == "seal4") o.kv_format = 5; else if (v == "seal2") o.kv_format = 6;
             else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4, q4_0, seal4 or seal2\n"); return false; }
         }
+        else if (a == "--kv-ssd") o.kv_ssd = true;
+        else if (a == "--kv-ram-mib") { o.kv_ram_mib = std::atoll(next()); o.kv_ssd_opts_set = true; }
+        else if (a == "--kv-ssd-dir") { o.kv_ssd_dir = next(); o.kv_ssd_opts_set = true; }
+        else if (a == "--kv-resident") { o.kv_resident = std::atoi(next()); o.kv_ssd_opts_set = true; }
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
@@ -310,6 +326,22 @@ int main(int argc, char** argv) {
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
+    // --kv-ssd: the run's tier counters at the end, then the shared RAM L2 and the I/O workers stopped (after the engine, declared below, has freed its tiers)
+    struct KvSsdShutdownGuard {
+        bool on = false;
+        ~KvSsdShutdownGuard() {
+            if (on) {
+                const strata::kernels::KvSsdCounters sc = strata::kernels::kv_ssd_global_counters();
+                std::fprintf(stderr, "strata-q4-lite: KV SSD: vram_hits=%llu ring_hits=%llu ram_l2_hits=%llu "
+                                     "ssd_misses=%llu ssd_wait_ms=%.2f ssd_read_mib=%.2f ssd_write_mib=%.2f "
+                                     "fast_path_skips=%llu io_errors=%llu\n",
+                             (unsigned long long) sc.vram_hits, (unsigned long long) sc.ring_hits, (unsigned long long) sc.ram_l2_hits,
+                             (unsigned long long) sc.ssd_misses, (double) sc.ssd_wait_us / 1000.0, (double) sc.ssd_read_bytes / 1048576.0,
+                             (double) sc.ssd_write_bytes / 1048576.0, (unsigned long long) sc.fast_path_skips, (unsigned long long) sc.io_errors);
+            }
+            strata::kernels::kv_ssd_global_shutdown();
+        }
+    } kv_ssd_shutdown_guard;
     if (o.rdna23_selftest || (gpu::rdna23_master_enabled() && std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {   // the variable only with STRATA_RDNA23=1 (a server with it set must not exit)
         std::string rep;
         const bool ok = cpu::rdna23_cpu_moe_selftest(rep);
@@ -322,6 +354,30 @@ int main(int argc, char** argv) {
     // REVIEW-NV M6b: Seal4 / Seal2 is a lossy KV codec of the NVIDIA FAST mode: only with STRATA_NV_Q4=1 (not EXACT) on a card it accepts
     if ((o.kv_format == 5 || o.kv_format == 6) && !bw::sealkv_on(o.device)) {
         std::fprintf(stderr, "--kv seal4 / seal2 needs STRATA_NV_Q4=1 (FAST mode, a build with -DQ4LITE_BW_Q4=ON) on a supported NVIDIA card; use fp16, int8, fp8, k8v4 or q4_0\n");
+        return 2;
+    }
+    // --kv-ssd: checked before anything is loaded or allocated
+    if (o.kv_ssd) {
+#if defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "strata-q4-lite: --kv-ssd is currently supported on CUDA only\n");
+        return 2;
+#endif
+        if (o.kv_format != 1) { std::fprintf(stderr, "strata-q4-lite: --kv-ssd requires --kv int8\n"); return 2; }
+        if (o.kv_ram_mib < 64) { std::fprintf(stderr, "strata-q4-lite: --kv-ram-mib must be >= 64\n"); return 2; }
+        if (o.kv_resident < 0) { std::fprintf(stderr, "strata-q4-lite: --kv-resident must be > 0\n"); return 2; }
+        const AttnShape as;   // the q4_lite geometry: one 4-cell block of INT8 K and V codes
+        const long long block_code_bytes = 2LL * as.nkv * 4 * as.hd;
+        if (block_code_bytes < 4096 || block_code_bytes % 4096 != 0) {
+            std::fprintf(stderr, "strata-q4-lite: --kv-ssd needs 4 KiB-aligned KV blocks (this geometry has %lld bytes)\n", block_code_bytes);
+            return 2;
+        }
+        if (o.elastic == 1 || o.elastic == 2) { std::fprintf(stderr, "strata-q4-lite: --kv-ssd does not run with --elastic on|kv (use --elastic off or leave it out)\n"); return 2; }
+        o.elastic = 0;   // auto: the KV pools are the --kv-ssd window, not elastic
+        if (o.kv_resident == 0) o.kv_resident = 20480;
+        attn_set_kv_ssd(true, o.kv_resident, static_cast<uint64_t>(o.kv_ram_mib), o.kv_ssd_dir);
+        kv_ssd_shutdown_guard.on = true;
+    } else if (o.kv_ssd_opts_set) {
+        std::fprintf(stderr, "strata-q4-lite: --kv-ram-mib, --kv-ssd-dir and --kv-resident need --kv-ssd\n");
         return 2;
     }
     // REVIEW-NV M3: the #8211 suffix index (8 ways + the 6-gram table) only with the switch on; otherwise the 0.1.75.1 index
@@ -837,6 +893,10 @@ int main(int argc, char** argv) {
             char xb[160];
             std::snprintf(xb, sizeof xb, " vram_experts=%d host_experts=%d embed_host=%d", model.experts_vram, model.experts_host, model.h_embed ? 1 : 0);
             sc.extra_info = xb;
+            if (o.kv_ssd) {   // the server reads these from the INFO line (as from strata's)
+                std::snprintf(xb, sizeof xb, " kv_ssd=1 kv_ram_mib=%lld", o.kv_ram_mib);
+                sc.extra_info += xb;
+            }
         }
         if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
         sc.model_base = o.model;

@@ -23,6 +23,7 @@
 #include <string>
 
 #include "q4_sealkv_bw.hpp"
+#include "strata/kernels/kv_stream.hpp"
 
 namespace strata::q4lite {
 
@@ -64,6 +65,12 @@ struct AttnState {
     void* ix_env = nullptr;
     // STRATA_HALO_Q4: true when KV pools & page_table are owned by StrixRadixPagedArena (non-identity page table)
     bool paged = false;
+    // --kv-ssd (attn_state_assign_ssd, INT8 only): the pools hold kv_resident_pages VRAM slots, page_table is the residency map of kv_map,
+    // kv_host is the tier's pinned write-ring + scales and ssd_tier the 3-tier store (VRAM -> shared RAM L2 -> SSD).  All null / 0 otherwise.
+    strata::kernels::KvStreamMap kv_map;
+    strata::kernels::KvHostPools kv_host;
+    strata::kernels::KvSsdTier* ssd_tier = nullptr;
+    int kv_resident_pages = 0;
 };
 inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr || s.seal.k_seal != nullptr; }   // a carved attention layer (any KV format)
 enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4, kKvSeal4 = 5, kKvSeal2 = 6 };
@@ -87,6 +94,20 @@ bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8
 size_t attn_state_bytes_paged_meta(const AttnShape& s, int max_ctx);
 bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, uint8_t* const* pools, int n_pools, int32_t* ext_page_table, AttnState& out);
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
+// --kv-ssd: the 3-tier KV cache (VRAM window of resident_cells -> shared RAM L2 of ram_mib -> temporary files in dir, "" = OS temp).  Process-wide, set once
+// before the states are carved; needs --kv int8 and a CUDA build.  Off by default: nothing else in this file changes then.
+void attn_set_kv_ssd(bool enabled, int resident_cells, uint64_t ram_mib, const std::string& dir);
+bool attn_kv_ssd();
+// a state carved with the tier when attn_kv_ssd() is on and max_ctx exceeds the resident window (else the same as attn_state_bytes / attn_state_assign)
+size_t attn_state_bytes_ssd(const AttnShape& s, int max_ctx);
+bool attn_state_assign_ssd(const AttnShape& s, int max_ctx, void* base, AttnState& out, std::string& err);
+// releases what attn_state_assign_ssd created outside `base` (the tier); a no-op for every other state
+void attn_state_free(AttnState& st);
+// --kv-ssd: cells [0, committed_cells) are final - complete blocks leave the write-ring for the RAM L2 (syncs `stream`, or the device when null, only when a block is due)
+bool attn_kv_ssd_commit(const AttnState& st, int committed_cells, cudaStream_t stream, std::string& err);
+// --kv-ssd: the query rows one call may resolve into the state's VRAM window (each row's selection names up to cap / 4 + 2 blocks); a large number without the tier.
+// attn_run stages longer calls; a graph window of more rows is not offered (Mixers::window_graph_ok).
+int attn_kv_ssd_max_rows(const AttnState& st);
 
 // per-call scratch for up to max_n tokens
 struct AttnScratch {

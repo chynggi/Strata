@@ -91,7 +91,7 @@ public:
         elastic_ix_ = (ke_ != nullptr) && bw::elastic_on(opt.device);
         const int kv_init_eff = std::min(opt.kv_init_cells, max_ctx_);
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_)
-                                            : (ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_));
+                                            : (ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes_ssd(as_, max_ctx_));
         size_t per_attn = al(attn_st_b) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_, max_ver_n_));
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
@@ -155,6 +155,15 @@ public:
             if (use_gdn_bf16_) { st.S = nullptr; st.S_bf16 = (uint16_t*) take(gdn_st_b); }
             else { st.S = (float*) take(gdn_st_b); st.S_bf16 = nullptr; }
         };
+        // a full-VRAM attention state, or with --kv-ssd one with a VRAM window and its tier (attn_state_assign_ssd)
+        auto assign_attn = [&](AttnState& st, const char* what) -> bool {
+            if (!attn_kv_ssd()) {
+                if (attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), st)) return true;
+                err = what;
+                return false;
+            }
+            return attn_state_assign_ssd(as_, max_ctx_, take(attn_state_bytes_ssd(as_, max_ctx_)), st, err);
+        };
         int n_attn_radix0 = 0;
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
@@ -185,7 +194,7 @@ public:
                         : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
                     if (!aok) { err = "attn state"; return false; }
                     ++n_attn_seen;
-                } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                } else if (!assign_attn(a.st, "attn state")) return false;
                 float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);
                 const AttnLayer& L = m.layers[il].attn;
                 attn_gamma_1pw(L.q_norm, gam, as_.hd, 0);
@@ -215,7 +224,7 @@ public:
                             : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
                         if (!aok) { err = "attn state"; return false; }
                         ++n_attn_seen;
-                    } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
+                    } else if (!assign_attn(a.st, "attn state")) return false;
                     a.w = attn_[il].w;
                     if (!attn_verify_assign(as_, take(attn_verify_bytes(as_, max_ver_n_)), a.vb, max_ver_n_)) { err = "attn verify"; return false; }
                 }
@@ -244,15 +253,17 @@ public:
                             : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
                         if (!aok) { err = "attn state (slot)"; return false; }
                         ++n_seen;
-                    } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state (slot)"; return false; }
+                    } else if (!assign_attn(a.st, "attn state (slot)")) return false;
                     a.w = attn_[il].w;
                 }
             }
         }
         MX_CK(cudaDeviceSynchronize(), err);
+        ssd_rows_ = 1 << 30;   // --kv-ssd: the widest window graph the VRAM windows hold the selections of
+        for (const A& a : attn_) if (attn_state_present(a.st)) ssd_rows_ = std::min(ssd_rows_, attn_kv_ssd_max_rows(a.st));
         // Blackwell Stage 3: build static device pointer tables for single-stream graph-capturable batched serving (C1..C64)
         batch_dev_ok_ = false;
-        if (S_ > 1 && T_ == 1 && bw::batch_graph_on(device_)) {
+        if (S_ > 1 && T_ == 1 && bw::batch_graph_on(device_) && !attn_kv_ssd()) {   // (--kv-ssd: the batch kernels read no tier; the per-slot path resolves)
             const int kvf = attn_kv_format();
             const bool fmt_ok = (kvf == kKvFp16 || kvf == kKvInt8 || kvf == kKvFp8);
             if (fmt_ok) {
@@ -356,6 +367,7 @@ public:
         return true;
     }
 
+    int ssd_rows_ = 1 << 30;   // --kv-ssd: attn_kv_ssd_max_rows of the states (no limit without the tier)
     bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
     bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
     bool win_wide_ok_ = true;   // the window kernels above 4 tokens passed theirs (warmed only with STRATA_NV_Q4 on)
@@ -367,6 +379,7 @@ public:
         if (d_bpos_) { cudaFree(d_bpos_); d_bpos_ = nullptr; }
         batch_dev_ok_ = false;
         radix_arena_.destroy();
+        for (A& a : attn_) attn_state_free(a.st);   // --kv-ssd: the tiers (nothing for a full-VRAM state)
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         pool_stop();
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
@@ -519,6 +532,10 @@ public:
             for (int r = 0; r < B; ++r) {
                 if (!radix_arena_.ensure_slot_cells(slots_of[r], pos_of[r] + 1, s, err)) return false;
             }
+        }
+        if (attn_kv_ssd()) {   // --kv-ssd: each row's cells before its position are final
+            for (int r = 0; r < B; ++r)
+                if (!attn_kv_ssd_commit(attn_[il + slots_of[r] * nl_ * T_].st, pos_of[r], s, err)) return false;
         }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
@@ -722,6 +739,7 @@ public:
         if (radix_arena_.active()) {
             if (!radix_arena_.ensure_slot_cells(slot_, pos + 1, s, err)) return false;
         }
+        if (attn_kv_ssd() && !kv_ssd_commit_slot(base_, pos, s, err)) return false;
         attn_decode_set_pos(as_, dec_, pos, s);
         for (int il = base_; il < base_ + nl_ * T_; ++il) pos_[il] = pos + 1;
         return true;
@@ -748,7 +766,7 @@ public:
     void set_pass(int p) override { pass_ = p; }
 
     // ---- graph-capturable speculative windows (see q4_mixers.hpp)
-    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && n >= 1 && n <= max_ver_n_ && (n <= 4 || win_wide_ok_); }
+    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && n >= 1 && n <= max_ver_n_ && (n <= 4 || win_wide_ok_) && n <= ssd_rows_; }
 
     bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) override {
         if (!m_ || n < 1 || n > max_ver_n_ || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }
@@ -759,6 +777,7 @@ public:
         if (radix_arena_.active()) {
             if (!radix_arena_.ensure_slot_cells(slot_, pos + n, s, err)) return false;
         }
+        if (attn_kv_ssd() && !kv_ssd_commit_slot(base_, pos, s, err)) return false;
         attn_win_set_pos(as_, win_, pos, n, s);
         return true;
     }
@@ -866,6 +885,15 @@ public:
 
     void window_committed(int pos0, int n_keep) override {
         for (int il = 0; il < nl_ * T_; ++il) { pos_[il] = pos0 + n_keep; gdn_[il].pending = false; attn_[il].pending = false; }
+        std::string e;
+        if (attn_kv_ssd() && !kv_ssd_commit_slot(0, pos0 + n_keep, nullptr, e)) std::fprintf(stderr, "q4lite: --kv-ssd commit after a window: %s\n", e.c_str());
+    }
+
+    // --kv-ssd: the cells before `pos` of every attention state of one slot (and its Loop passes) are final (attn_kv_ssd_commit)
+    bool kv_ssd_commit_slot(int base, int pos, cudaStream_t s, std::string& err) {
+        for (int il = base; il < base + nl_ * T_; ++il)
+            if (!attn_kv_ssd_commit(attn_[il].st, pos, s, err)) return false;
+        return true;
     }
 
     // ---- Blackwell Stage 9: graph-capturable m<=16 tree verify + commit

@@ -201,6 +201,15 @@ endif()
 
 # the prompt side of pictures (placeholder expansion, M-RoPE layout): no GPU, no weights
 enable_testing()
+
+# --kv-ssd: the attention with the 3-tier KV cache against the full-VRAM INT8 attention, bit for bit (CUDA card, no model; exit 77 without a card)
+if(NOT Q4LITE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
+  add_executable(q4_kv_ssd_parity q4_kv_ssd_parity.cpp)
+  target_link_libraries(q4_kv_ssd_parity PRIVATE q4lite_gpu)
+  set_target_properties(q4_kv_ssd_parity PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  add_test(NAME q4_kv_ssd_parity COMMAND q4_kv_ssd_parity)
+  set_tests_properties(q4_kv_ssd_parity PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_prompt_test.cpp)
 target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
 add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)

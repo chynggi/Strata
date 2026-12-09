@@ -14,6 +14,7 @@
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -30,7 +31,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::q4lite {
@@ -223,9 +226,10 @@ void kv_append_fmt(const AttnShape& s, const AttnState& st, AttnScratch& sc, con
     const K::QsaShapes q = qshapes(s);
     const bool one = N == 1;
     const int32_t* d_steps = steps;
+    const K::KvHostPools* host = st.ssd_tier ? &st.kv_host : nullptr;   // --kv-ssd: the tier's write-ring always, the VRAM slot only when resident
     if (st.kv_fmt == kKvInt8 || st.kv_fmt == kKvFp8) {
-        if (one) K::kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, d_steps, k, v, q, stream);
-        else K::kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, steps, K::kStepCount, k, v, s.kv_width(), N, q, stream, nullptr);
+        if (one) K::kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, d_steps, k, v, q, stream, host);
+        else K::kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, steps, K::kStepCount, k, v, s.kv_width(), N, q, stream, host);
     } else if (st.kv_fmt == kKvQ4) {   // q4_0: K and V rotated (K in place in sc.k, V into sc.v_rot), the queries are rotated by the caller
         K::fwht256_cuda(k, sc.k, (int64_t) (one ? 1 : N) * s.nkv, stream);
         K::fwht256_cuda(v, sc.v_rot, (int64_t) (one ? 1 : N) * s.nkv, stream);
@@ -260,6 +264,81 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
         halo_qsa::halo_ix_update_range(st.ix_pooled, p0, N, static_cast<halo_qsa::HaloIxBlockI8*>(st.ix_i8),
                                        static_cast<halo_qsa::HaloIxSuperEnvI8*>(st.ix_env), stream);
     }
+}
+
+// ---- --kv-ssd (the shared KvSsdTier, kv_ssd_tier.hpp; the main engine's pattern in core/layer.cpp and prefill.cpp)
+bool g_kv_ssd = false;
+int g_kv_ssd_resident = 20480;        // cells of the VRAM window
+uint64_t g_kv_ssd_ram_mib = 2048;
+std::string g_kv_ssd_dir;
+constexpr int kKvSsdMinSlots = 1024;  // kv_ssd_resolve walks the selection with one 1024-thread block: the window holds at least that many pages
+
+// the VRAM pages of a state's window, 0 when the window holds the whole context (the state is then carved as without --kv-ssd)
+int ssd_resident_pages(int max_ctx) {
+    const int pages = max_ctx / 4;
+    const int r = (std::max(g_kv_ssd_resident, kKvSsdMinSlots * 4) + 3) / 4;
+    return r < pages ? r : 0;
+}
+bool ssd_on_for(int max_ctx) { return g_kv_ssd && g_kv_fmt == kKvInt8 && ssd_resident_pages(max_ctx) > 0; }
+
+// The prompt path's staging pool (identity layout, INT8, the whole context): one per process, used by one --kv-ssd layer at a time on the
+// prompt path (stage the tier in, attend, unstage the new blocks), as prefill.cpp does with the main engine's streamed layers.
+struct SsdStage {
+    void* base = nullptr;
+    int8_t* k_q = nullptr;
+    int8_t* v_q = nullptr;
+    uint16_t* k_scale = nullptr;
+    uint16_t* v_scale = nullptr;
+    int32_t* table = nullptr;
+    size_t pages = 0;
+    int users = 0;
+};
+SsdStage g_stage;
+std::mutex g_ssd_mu;
+std::unordered_map<const K::KvSsdTier*, int64_t> g_ssd_flushed;   // blocks each tier was told are final (attn_kv_ssd_commit / the staged prompt path)
+
+void ssd_stage_release() {
+    if (g_stage.base) { cudaDeviceSynchronize(); cudaFree(g_stage.base); }
+    g_stage = SsdStage{};
+}
+bool ssd_stage_ensure(const AttnShape& s, size_t pages, std::string& err) {
+    if (g_stage.pages >= pages) return true;
+    const int users = g_stage.users;
+    ssd_stage_release();
+    const size_t cells = pages * s.nkv * 4;
+    const size_t bytes = kv_pool_bytes(s, pages, kKvInt8) + al16(pages * 4);
+    if (cudaMalloc(&g_stage.base, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        g_stage = SsdStage{};
+        err = "--kv-ssd: cannot allocate the prompt staging pool (" + std::to_string(bytes >> 20) + " MiB of VRAM)";
+        return false;
+    }
+    uint8_t* p = (uint8_t*) g_stage.base;
+    g_stage.k_q = (int8_t*) p;       p += al16(cells * s.hd);
+    g_stage.v_q = (int8_t*) p;       p += al16(cells * s.hd);
+    g_stage.k_scale = (uint16_t*) p; p += al16(cells * (s.hd / 64) * 2);
+    g_stage.v_scale = (uint16_t*) p; p += al16(cells * (s.hd / 64) * 2);
+    g_stage.table = (int32_t*) p;
+    g_stage.pages = pages;
+    g_stage.users = users;
+    std::vector<int32_t> tab(pages);
+    for (size_t i = 0; i < pages; ++i) tab[i] = (int32_t) i;
+    if (cudaMemcpy(g_stage.table, tab.data(), pages * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        err = "--kv-ssd: cannot fill the staging pool's page table";
+        return false;
+    }
+    return true;
+}
+void ssd_mark_flushed(const K::KvSsdTier* t, int64_t blocks) {
+    std::lock_guard<std::mutex> lk(g_ssd_mu);
+    int64_t& done = g_ssd_flushed[t];
+    if (blocks > done) done = blocks;
+}
+
+// make the blocks the selection of n_q queries names resident in the state's VRAM window (capturable; a no-op without the tier)
+void ssd_resolve(const AttnShape& s, const AttnState& st, const int32_t* ids, const int32_t* steps, int n_q, int cap, cudaStream_t stream) {
+    if (st.ssd_tier) K::kv_ssd_resolve(st.ssd_tier, st.kv_map, pools_of(st), ids, steps, n_q, cap, qshapes(s), stream);
 }
 
 }  // namespace
@@ -510,6 +589,127 @@ void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stre
         cudaMemsetAsync(st.ix_env, 0, n_sb * sizeof(halo_qsa::HaloIxSuperEnvI8), stream);
     }
     // the KV pools need no clearing: cells are read only after they are written
+    if (st.ssd_tier) {   // --kv-ssd: nothing resident, the tier empty (its files are not cleared: no block is read before this context writes it)
+        K::kv_stream_reset(st.kv_map, stream);
+        K::kv_ssd_tier_reset(st.ssd_tier, stream);
+        std::lock_guard<std::mutex> lk(g_ssd_mu);
+        g_ssd_flushed.erase(st.ssd_tier);
+    }
+}
+
+void attn_set_kv_ssd(bool enabled, int resident_cells, uint64_t ram_mib, const std::string& dir) {
+    g_kv_ssd = enabled;
+    g_kv_ssd_resident = resident_cells > 0 ? resident_cells : 20480;
+    g_kv_ssd_ram_mib = ram_mib == 0 ? 2048 : (ram_mib < 64 ? 64 : ram_mib);
+    g_kv_ssd_dir = dir;
+}
+bool attn_kv_ssd() { return g_kv_ssd; }
+
+size_t attn_state_bytes_ssd(const AttnShape& s, int max_ctx) {
+    if (!ssd_on_for(max_ctx)) return attn_state_bytes(s, max_ctx);
+    const size_t pages = (size_t) max_ctx / 4;
+    const size_t slots = (size_t) ssd_resident_pages(max_ctx);
+    return kv_pool_bytes(s, slots, kKvInt8) + al16(pages * 4) + 5 * al16(slots * 4) + al16((size_t) K::kKvCtlInts * 4) + al16((size_t) kTail * s.ixd * 4) +
+           al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16 + halo_ix_extra_bytes(pages);
+}
+
+bool attn_state_assign_ssd(const AttnShape& s, int max_ctx, void* base, AttnState& o, std::string& err) {
+    if (!ssd_on_for(max_ctx)) {
+        if (!attn_state_assign(s, max_ctx, base, o)) { err = "attn state"; return false; }
+        return true;
+    }
+    if (!base || max_ctx % 4 != 0 || max_ctx < 8) { err = "attn state (kv-ssd): bad context"; return false; }
+    const size_t pages = (size_t) max_ctx / 4;
+    const int slots = ssd_resident_pages(max_ctx);
+    uint8_t* p = (uint8_t*) base;
+    o.max_ctx = max_ctx;
+    o.kv_fmt = kKvInt8;
+    {
+        const size_t cells = (size_t) slots * s.nkv * 4;   // the VRAM window: `slots` pages
+        o.k_q = (int8_t*) p;      p += al16(cells * s.hd);
+        o.v_q = (int8_t*) p;      p += al16(cells * s.hd);
+        o.k_scale = (uint16_t*) p; p += al16(cells * (s.hd / 64) * 2);
+        o.v_scale = (uint16_t*) p; p += al16(cells * (s.hd / 64) * 2);
+    }
+    o.page_table = (int32_t*) p; p += al16(pages * 4);   // the residency map: block -> slot, or -1
+    o.kv_map = K::KvStreamMap{};
+    o.kv_map.page_table = o.page_table;
+    o.kv_map.n_blocks = (int64_t) pages;
+    o.kv_map.n_slots = slots;
+    o.kv_map.slot_block = (int32_t*) p; p += al16((size_t) slots * 4);
+    o.kv_map.slot_stamp = (int32_t*) p; p += al16((size_t) slots * 4);
+    o.kv_map.slot_ref = (int32_t*) p;   p += al16((size_t) slots * 4);
+    o.kv_map.miss_block = (int32_t*) p; p += al16((size_t) slots * 4);
+    o.kv_map.miss_slot = (int32_t*) p;  p += al16((size_t) slots * 4);
+    o.kv_map.ctl = (int32_t*) p;        p += al16((size_t) K::kKvCtlInts * 4);
+    o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
+    o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
+    o.ix_pooled = (float*) p; p += al16((pages + 1) * s.ixd * 4);
+    o.ix_block_pos = (int32_t*) p; p += 16;
+    if (halo_two_pass_on()) {
+        const size_t n_sb = (pages + halo_qsa::kSbBlocks) / halo_qsa::kSbBlocks + 1;
+        o.ix_i8 = p; p += al16((pages + 1) * sizeof(halo_qsa::HaloIxBlockI8));
+        o.ix_env = p; p += al16(n_sb * sizeof(halo_qsa::HaloIxSuperEnvI8));
+    } else {
+        o.ix_i8 = nullptr;
+        o.ix_env = nullptr;
+    }
+    o.kv_resident_pages = slots;
+    std::lock_guard<std::mutex> lk(g_ssd_mu);
+    if (!ssd_stage_ensure(s, pages, err)) return false;
+    K::KvSsdConfig cfg;
+    cfg.ram_l2_mib = g_kv_ssd_ram_mib;
+    cfg.ssd_dir = g_kv_ssd_dir;
+    std::string e;
+    if (!K::kv_ssd_global_init(cfg, e)) err = "--kv-ssd init failed: " + e;
+    else if (!(o.ssd_tier = K::kv_ssd_tier_create((int64_t) pages, slots, qshapes(s), o.kv_host, e))) err = "--kv-ssd tier create failed: " + e;
+    if (!o.ssd_tier) {
+        if (g_stage.users == 0) ssd_stage_release();
+        return false;
+    }
+    ++g_stage.users;
+    g_ssd_flushed.erase(o.ssd_tier);
+    K::kv_stream_reset(o.kv_map, nullptr);
+    K::kv_ssd_tier_reset(o.ssd_tier, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = std::string("attn state (kv-ssd): ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    return true;
+}
+
+void attn_state_free(AttnState& st) {
+    if (!st.ssd_tier) return;
+    cudaDeviceSynchronize();
+    std::lock_guard<std::mutex> lk(g_ssd_mu);
+    g_ssd_flushed.erase(st.ssd_tier);
+    K::kv_ssd_tier_destroy(st.ssd_tier);
+    st.ssd_tier = nullptr;
+    st.kv_host = K::KvHostPools{};
+    if (g_stage.users > 0 && --g_stage.users == 0) ssd_stage_release();
+}
+
+bool attn_kv_ssd_commit(const AttnState& st, int committed_cells, cudaStream_t stream, std::string& err) {
+    if (!st.ssd_tier || committed_cells <= 0) return true;
+    const int64_t blocks = std::min<int64_t>(committed_cells / 4, st.max_ctx / 4);
+    {
+        std::lock_guard<std::mutex> lk(g_ssd_mu);
+        const auto it = g_ssd_flushed.find(st.ssd_tier);
+        if (it != g_ssd_flushed.end() && blocks <= it->second) return true;
+    }
+    if (blocks <= 0) return true;
+    // the ring blocks are read by the host: the kernels that wrote them must be done
+    const cudaError_t e = stream ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
+    if (e != cudaSuccess) { err = std::string("kv-ssd commit: ") + cudaGetErrorString(e); return false; }
+    if (!K::kv_ssd_flush_committed(st.ssd_tier, blocks, err)) return false;
+    ssd_mark_flushed(st.ssd_tier, blocks);
+    return true;
+}
+
+int attn_kv_ssd_max_rows(const AttnState& st) {
+    if (!st.ssd_tier) return 1 << 30;
+    static const int per_row = [] {
+        const K::QsaShapes q = K::qsa_real_shapes();   // the compiled geometry (shape_ok holds every state to it)
+        return (int) (K::qsa_selection_width(K::kTopkMaxCells, q) / q.page_size) + 2;
+    }();
+    return st.kv_resident_pages / per_row;
 }
 
 size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx) {
@@ -620,6 +820,39 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
     if (vb && N > kAttnVerifyMax) { err = "attn_run: a verify window holds at most 16 tokens"; return false; }
     const K::QsaShapes q = qshapes(s);
     const int qw = s.ixh * s.ixd;
+    if (st.ssd_tier && !attn_kv_ssd_commit(st, pos0, stream, err)) return false;   // --kv-ssd: the cells before pos0 are final (the write-ring has room for this call)
+    if (st.ssd_tier && N > attn_kv_ssd_max_rows(st)) {
+        // --kv-ssd, more rows than the VRAM window holds the selections of: the cells before pos0 staged from the tier into the identity staging pool and
+        // the call run there as without the tier.  A prompt chunk: the resident slots of the touched blocks given the new cells, the new blocks unstaged
+        // into the tier (an unfinished last block stays in the write-ring).  A verify window: its cells only to the write-ring and the resident slots
+        // (nothing is final before the commit).
+        AttnState stg = st;
+        stg.k_q = g_stage.k_q;
+        stg.v_q = g_stage.v_q;
+        stg.k_scale = g_stage.k_scale;
+        stg.v_scale = g_stage.v_scale;
+        stg.page_table = g_stage.table;
+        stg.ssd_tier = nullptr;
+        stg.kv_host = K::KvHostPools{};
+        stg.kv_map = K::KvStreamMap{};
+        stg.kv_resident_pages = 0;
+        if (!g_stage.base || g_stage.pages < (size_t) st.max_ctx / 4) { err = "attn_run: --kv-ssd staging pool missing"; return false; }
+        const K::QsaAttnPools sp = pools_of(stg);
+        if (!K::kv_ssd_stage_from_tier(st.ssd_tier, sp, (pos0 + 3) / 4, q, stream, err)) return false;
+        if (!attn_run(s, w, stg, sc, q_proj, k_proj, v_proj, idx_qk, N, pos0, out, stream, err, opt, vb)) return false;
+        if (vb) {
+            kv_append_fmt(s, st, sc, sc.k, v_proj, N, sc.steps, stream);   // sc.k / sc.steps: the window's roped K and step records
+            return launch_ok(err, "attn_run (kv-ssd window)");
+        }
+        AttnState slots_only = st;
+        slots_only.ssd_tier = nullptr;
+        kv_append_fmt(s, slots_only, sc, sc.k, v_proj, N, sc.steps, stream);   // sc.k / sc.steps: the chunk's roped K and step records
+        const bool tail = ((pos0 + N) % 4) != 0;
+        const int64_t b1 = (pos0 + N + 3) / 4;
+        if (!K::kv_ssd_unstage_to_tier(st.ssd_tier, sp, pos0 / 4, b1, q, stream, err, tail)) return false;
+        ssd_mark_flushed(st.ssd_tier, tail ? b1 - 1 : b1);
+        return launch_ok(err, "attn_run (kv-ssd prompt)");
+    }
     try {
         // 1. q / k norm + rope (q rows are the per-head [query | gate] rows of q_proj: stride 2*hd, the gate half is skipped), index split
         fill_pos_kernel<<<(N * s.nh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.nh, s.nh, pos0);
@@ -684,6 +917,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
                     K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
             }
         }
+        ssd_resolve(s, st, sc.sel_ids, sc.steps, N, sc.cap, stream);   // --kv-ssd (N <= 16 or a verify window): the selected blocks into the VRAM window
         // 5. attention over the selected tokens
         bool gated_done = false;
         if (kv_is_seal(st.kv_fmt)) {
@@ -768,6 +1002,7 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);
         if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)))
             K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        ssd_resolve(s, st, sc.sel_ids, d.steps, 1, sc.cap, stream);
         if (kv_is_seal(st.kv_fmt)) {
             sealkv_attention(st.seal, sc.q, sc.sel_ids, d.steps, K::kStepCount, sc.cap, 1, s.nh, s.nkv, s.hd, sc.attn_scratch, sc.attn, stream);
         } else {
@@ -906,6 +1141,7 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);
         if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)))
             K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        ssd_resolve(s, st, sc.sel_ids, d.steps, n, sc.cap, stream);
         if (kv_is_seal(st.kv_fmt)) {
             for (int t0 = 0; t0 < n; t0 += sc.attn_batch) {
                 const int nb = std::min(sc.attn_batch, n - t0);
@@ -1220,6 +1456,7 @@ bool attn_window_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnSt
 
         // 5. Remap logical cells >= pos0 to provisional physical cells pos0 + d_anc[t][cell - pos0]
         k_remap_tree_sel_ids<<<n, 256, 0, stream>>>(sc.sel_ids, d.steps, d.pos0_save, d_anc, sc.cap);
+        ssd_resolve(s, st, sc.sel_ids, d.steps, n, sc.cap, stream);   // --kv-ssd: the cells the attention reads (after the remap)
 
         // 6. Standard attention over the remapped exact ancestor cells + output gate
         if (kv_is_seal(st.kv_fmt)) {
@@ -1507,10 +1744,12 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
     const int qw = s.ixh * s.ixd;
     const int kv_fmt = sts[0]->kv_fmt;
     int max_active = 1;
+    bool any_ssd = false;
     for (int r = 0; r < B; ++r) {
         if (pos_of[r] < 0 || pos_of[r] >= sts[r]->max_ctx) { err = "attn_decode_batch_slots: position out of range"; return false; }
         const int act = (pos_of[r] + 1) / s.ixb + 1;
         if (act > max_active) max_active = act;
+        any_ssd = any_ssd || sts[r]->ssd_tier != nullptr;
     }
     try {
         // 1. Build steps [B][4] and pos_q [B*nh] on GPU without host sync
@@ -1542,7 +1781,7 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
                 k_halo_kv_append_fp16_slots<<<dim3((unsigned) s.nkv, (unsigned) nb), (unsigned) s.hd, 0, stream>>>(
                     a, sc.k + (size_t) r0 * s.kv_width(), v_proj + (size_t) r0 * s.kv_width(), s.nkv, s.hd);
             }
-        } else if (kv_fmt == kKvInt8) {
+        } else if (kv_fmt == kKvInt8 && !any_ssd) {   // (--kv-ssd: the per-slot append below, which also writes the tier's write-ring)
             for (int r0 = 0; r0 < B; r0 += kHaloBatchChunk) {
                 const int nb = std::min(kHaloBatchChunk, B - r0);
                 HaloKvI8Slots a{};
@@ -1558,7 +1797,7 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
                     a, sc.k + (size_t) r0 * s.kv_width(), v_proj + (size_t) r0 * s.kv_width(), s.nkv, s.hd);
             }
         } else {
-            // fp8 / q4_0 / k8v4: reuse existing format-specific append per slot (still single-stream, 0 OS threads)
+            // fp8 / q4_0 / k8v4 / int8 under --kv-ssd: reuse existing format-specific append per slot (still single-stream, 0 OS threads)
             for (int r = 0; r < B; ++r) {
                 kv_append_fmt(s, *sts[r], sc, sc.k + (size_t) r * s.kv_width(), v_proj + (size_t) r * s.kv_width(),
                               1, sc.steps + (size_t) r * K::kStepCount, stream);
@@ -1603,6 +1842,24 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
                                      nb, sc.max_blocks, q, sc.sel_scores + (size_t) r0 * sc.max_blocks, stream);
         }
         K::qsa_block_topk(sc.sel_scores, sc.steps, B, sc.max_blocks, sc.cap, q, sc.sel_ids, stream, max_active);
+        if (any_ssd) {   // --kv-ssd: one grouped resolve per 16 slots (each slot its own map and tier)
+            for (int r0 = 0; r0 < B; r0 += K::kKvResolveMaxGroups) {
+                K::KvResolveGroups g{};
+                for (int r = r0; r < std::min(B, r0 + K::kKvResolveMaxGroups); ++r) {
+                    const AttnState& x = *sts[r];
+                    if (!x.ssd_tier) continue;
+                    g.map[g.ng] = x.kv_map;
+                    g.slots[g.ng] = pools_of(x);
+                    g.host[g.ng] = x.kv_host;
+                    g.ssd[g.ng] = x.ssd_tier;
+                    g.fmt[g.ng] = K::kKvInt8;
+                    g.first[g.ng] = r;
+                    g.ntok[g.ng] = 1;
+                    ++g.ng;
+                }
+                if (g.ng > 0) K::kv_ssd_resolve_groups(g, sc.sel_ids, sc.steps, sc.cap, q, stream);
+            }
+        }
 
         // 6. Batched QSA decode attention (chunks of 8 slots per launch; sc.attn_batch >= 32 >= 8)
         if (kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) B * s.nh, stream);
