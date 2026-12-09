@@ -717,8 +717,8 @@ uint64_t attn_kv_ssd_staged_calls() { return g_ssd_staged_calls; }
 int attn_kv_ssd_max_rows(const AttnState& st) {
     if (!st.ssd_tier) return 1 << 30;
     // the window holds `per_row` pages for each row's selection at the compiled geometry.  A selection whose cells all fall in
-    // different pages is wider than that (one page per cell at worst); those blocks are left unresident and the attention masks
-    // them (page < 0) instead of reading stale bytes, so the bound is the practical row count, not a proof.
+    // different pages is wider than that; the resolver stops claiming once all n_slots can hold no more, and those blocks stay
+    // unmapped (page -1) so the attention masks them instead of reading stale bytes.
     static const int per_row = [] {
         const K::QsaShapes q = K::qsa_real_shapes();   // the compiled geometry (shape_ok holds every state to it)
         return (int) (K::qsa_selection_width(K::kTopkMaxCells, q) / q.page_size) + 2;

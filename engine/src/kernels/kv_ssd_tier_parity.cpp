@@ -281,12 +281,73 @@ int main() {
             } else {
                 std::printf("  flush beyond the write-ring refused: %s\n", berr.c_str());
             }
-            std::string aerr;   // still below the limit, so the tier keeps flushing after a refusal
+            std::string aerr;   // still below the limit, so the tier keeps flushing after a refusal (these blocks spill to SSD)
             if (!k::kv_ssd_flush_committed(tr, (int64_t) k::kKvSsdWriteRingBlocks - 300, aerr)) {
                 std::fprintf(stderr, "  the refused flush left the tier unusable: %s\n", aerr.c_str());
                 ++failures;
             }
             k::kv_ssd_tier_destroy(tr);
+        }
+
+        // The resolver's miss arrays hold n_slots entries.  A selection whose cells fall in more pages than that used to write
+        // past miss_block into miss_slot and the control words; a guard array right behind them catches it.
+        {
+            k::KvHostPools hr_o{};
+            const int64_t tiny_slots = 1024;   // the resolver's own floor; the selection below spans more pages than this
+            k::KvSsdTier* to = k::kv_ssd_tier_create(n_blocks, tiny_slots, s, hr_o, err);
+            if (!to) {
+                std::fprintf(stderr, "  miss-bound kv_ssd_tier_create failed: %s\n", err.c_str());
+                return 1;
+            }
+            k::KvStreamMap mo{};   // miss_block, then its own guard array right behind it: an overflow lands in the guard
+            const size_t guard_words = 4096;
+            const size_t oob_pages = 1100;
+            mo.page_table = dalloc<int32_t>((size_t) n_blocks);
+            mo.slot_block = dalloc<int32_t>((size_t) tiny_slots);
+            mo.slot_stamp = dalloc<int32_t>((size_t) tiny_slots);
+            mo.slot_ref = dalloc<int32_t>((size_t) tiny_slots);
+            mo.miss_block = dalloc<int32_t>((size_t) (tiny_slots + guard_words));
+            mo.miss_slot = dalloc<int32_t>((size_t) tiny_slots);
+            mo.ctl = dalloc<int32_t>(k::kKvCtlInts);
+            mo.n_blocks = n_blocks;
+            mo.n_slots = tiny_slots;
+            k::kv_stream_reset(mo, nullptr);
+            ck(cudaMemsetAsync(mo.miss_block, 0x5A, (size_t) (tiny_slots + guard_words) * 4, stream), "guard fill");
+            // 1100 pages, one cell each, none resident: more misses than the 1024 entries the array has
+            std::vector<int32_t> sel((size_t) (oob_pages * 4));
+            for (int b = 0; b < (int) oob_pages; ++b)
+                for (int j = 0; j < 4; ++j) sel[(size_t) (b * 4 + j)] = b * 4 + j;
+            k::kv_stream_reset(mo, stream);   // page_table starts all -1: nothing is resident
+            int32_t* o_ids = dalloc<int32_t>((size_t) (oob_pages * 4));
+            int32_t* o_steps = dalloc<int32_t>(k::kStepCount);
+            ck(cudaMemcpyAsync(o_ids, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice, stream), "oob ids");
+            const int32_t ost[4] = {(int32_t) (oob_pages * 4 - 1), (int32_t) (oob_pages * 4), (int32_t) oob_pages,
+                                    (int32_t) oob_pages};
+            ck(cudaMemcpyAsync(o_steps, ost, sizeof ost, cudaMemcpyHostToDevice, stream), "oob steps");
+            Int8Pool po, qo;
+            po.alloc(n_blocks, s);
+            qo.alloc(tiny_slots, s);
+            k::kv_ssd_resolve(to, mo, qo.attn(mo.page_table), o_ids, o_steps, 1, (int) (oob_pages * 4), s, stream);
+            ck(cudaStreamSynchronize(stream), "oob sync");
+            std::vector<int32_t> guard(guard_words);
+            ck(cudaMemcpy(guard.data(), mo.miss_block + tiny_slots, guard.size() * 4, cudaMemcpyDeviceToHost), "guard read");
+            int guard_bad = 0;
+            for (const int32_t w : guard) if (w != (int32_t) 0x5A5A5A5A) ++guard_bad;
+            if (guard_bad != 0) {
+                std::fprintf(stderr, "  the resolver wrote %d word(s) past its miss arrays\n", guard_bad);
+                ++failures;
+            } else {
+                std::printf("  resolver miss list stayed inside its %lld entries (%zu pages selected)\n",
+                            (long long) tiny_slots, oob_pages);
+            }
+            ck(cudaFree(o_ids), "free o_ids");
+            ck(cudaFree(o_steps), "free o_steps");
+            po.free();
+            qo.free();
+            ck(cudaFree(mo.miss_slot), "free miss_slot");
+            mo.miss_slot = nullptr;   // miss_block is one allocation that holds the guard: free it with the map
+            free_map(mo);
+            k::kv_ssd_tier_destroy(to);
         }
 
         // The ring is copied from host memory, so a flush must wait for the kernels that wrote it even when they ran on
@@ -306,7 +367,7 @@ int main() {
             std::vector<float> hko((size_t) (H * D), 9.f), hvo((size_t) (H * D), -9.f);
             std::vector<int32_t> hsto((size_t) k::kStepCount, 0);
             const int64_t b = 8;
-            hsto[0] = 4; hsto[1] = (int32_t) (b * 4); hsto[2] = (int32_t) ((b + 1) * 4); hsto[3] = 4;
+            hsto[0] = (int32_t) (b * 4); hsto[1] = (int32_t) ((b + 1) * 4); hsto[2] = (int32_t) (b + 1); hsto[3] = 4;
             k::KvStreamMap mx{};   // its own map: the append only needs the page table to reach the ring slot, and the replays
                                    // below must find `m` exactly as this test left it
             int32_t* mx_pt = dalloc<int32_t>((size_t) n_blocks);

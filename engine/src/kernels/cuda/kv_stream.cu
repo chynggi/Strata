@@ -94,6 +94,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
+    const int n = (int) m.n_slots;
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
@@ -107,7 +108,11 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                // miss_block/miss_slot hold n_slots entries: a slot index past the end would write into the array after it
+                // and corrupt the map, so a claim that does not fit is released (attention masks a block still at -1).
+                const int idx = atomicAdd(&s_nmiss, 1);
+                if (idx < n) m.miss_block[idx] = b;
+                else m.page_table[b] = -1;
             }
         }
     }
@@ -115,7 +120,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int need = s_nmiss < n ? s_nmiss : n;   // never more than the slots (and the miss arrays) can hold
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
