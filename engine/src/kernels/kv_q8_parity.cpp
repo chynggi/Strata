@@ -77,6 +77,125 @@ int bench() {
     return 0;
 }
 
+void test_kv_q8_write_ring() {
+    k::QsaShapes s = k::qsa_real_shapes();
+    const int H = (int) s.n_head_kv, D = (int) s.head_dim, P = (int) s.page_size, G = D / k::KV_Q8_GROUP;
+    constexpr int ring_blocks = 16;
+    constexpr int total_blocks = 21;
+    const int total_tokens = total_blocks * P;
+    const int ring_cells = ring_blocks * P;
+    const int total_cells = total_blocks * P;
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> nd(0.f, 1.f);
+
+    std::vector<int32_t> table_neg(total_blocks, -1);
+    int32_t* d_table = dalloc<int32_t>(total_blocks);
+    ck(cudaMemcpy(d_table, table_neg.data(), total_blocks * sizeof(int32_t), cudaMemcpyHostToDevice), "ring table");
+
+    k::KvHostPools host;
+    host.k_q = dalloc<int8_t>((size_t) ring_cells * H * D);
+    host.v_q = dalloc<int8_t>((size_t) ring_cells * H * D);
+    host.k_scale = dalloc<uint16_t>((size_t) total_cells * H * G);
+    host.v_scale = dalloc<uint16_t>((size_t) total_cells * H * G);
+    host.host_ring_mask = ring_blocks - 1;  // 15
+
+    float* kcur = dalloc<float>((size_t) P * H * D);
+    float* vcur = dalloc<float>((size_t) P * H * D);
+    int32_t* step = dalloc<int32_t>((size_t) P * k::kStepCount);
+
+    std::vector<std::vector<float>> hk(total_tokens), hv(total_tokens);
+    for (int pos = 0; pos < total_tokens; ++pos) {
+        hk[pos].resize(H * D);
+        hv[pos].resize(H * D);
+        const float scale = (pos % 7 == 0) ? 1e-3f : (pos % 11 == 0 ? 40.f : 1.f);
+        for (auto& x : hk[pos]) x = nd(rng) * scale;
+        for (auto& x : hv[pos]) x = nd(rng) * scale;
+    }
+
+    // Append pos = 0..79 via kv_append_q8_step and pos = 80..83 via kv_append_q8_steps.
+    for (int pos = 0; pos < total_tokens - P; ++pos) {
+        int32_t hstep[k::kStepCount] = {pos, pos + 1, 0, 0};
+        ck(cudaMemcpy(step, hstep, sizeof(hstep), cudaMemcpyHostToDevice), "ring step");
+        ck(cudaMemcpy(kcur, hk[pos].data(), hk[pos].size() * sizeof(float), cudaMemcpyHostToDevice), "ring k");
+        ck(cudaMemcpy(vcur, hv[pos].data(), hv[pos].size() * sizeof(float), cudaMemcpyHostToDevice), "ring v");
+        k::kv_append_q8_step(nullptr, nullptr, nullptr, nullptr, d_table, step, kcur, vcur, s, nullptr, &host);
+    }
+    {
+        std::vector<int32_t> hsteps((size_t) P * k::kStepCount, 0);
+        std::vector<float> hkc((size_t) P * H * D), hvc((size_t) P * H * D);
+        for (int j = 0; j < P; ++j) {
+            const int pos = total_tokens - P + j;
+            hsteps[j * k::kStepCount + k::kStepPos] = pos;
+            hsteps[j * k::kStepCount + 1] = pos + 1;
+            std::copy(hk[pos].begin(), hk[pos].end(), hkc.begin() + (size_t) j * H * D);
+            std::copy(hv[pos].begin(), hv[pos].end(), hvc.begin() + (size_t) j * H * D);
+        }
+        ck(cudaMemcpy(step, hsteps.data(), hsteps.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "ring steps");
+        ck(cudaMemcpy(kcur, hkc.data(), hkc.size() * sizeof(float), cudaMemcpyHostToDevice), "ring k steps");
+        ck(cudaMemcpy(vcur, hvc.data(), hvc.size() * sizeof(float), cudaMemcpyHostToDevice), "ring v steps");
+        k::kv_append_q8_steps(nullptr, nullptr, nullptr, nullptr, d_table, step, k::kStepCount, kcur, vcur, H * D, P,
+                              s, nullptr, &host);
+    }
+    ck(cudaDeviceSynchronize(), "ring append");
+
+    std::vector<int8_t> hkq((size_t) ring_cells * H * D), hvq((size_t) ring_cells * H * D);
+    std::vector<uint16_t> hks((size_t) total_cells * H * G), hvs((size_t) total_cells * H * G);
+    ck(cudaMemcpy(hkq.data(), host.k_q, hkq.size(), cudaMemcpyDeviceToHost), "ring kq d2h");
+    ck(cudaMemcpy(hvq.data(), host.v_q, hvq.size(), cudaMemcpyDeviceToHost), "ring vq d2h");
+    ck(cudaMemcpy(hks.data(), host.k_scale, hks.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "ring ks d2h");
+    ck(cudaMemcpy(hvs.data(), host.v_scale, hvs.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "ring vs d2h");
+
+    long bad_ring = 0;
+    // Blocks 5..15 stay in ring slots 5..15; blocks 16..20 overwrite ring slots 0..4.
+    for (int pos = 0; pos < total_tokens; ++pos) {
+        const int blk = pos / P;
+        const int off = pos % P;
+        const bool code_expected = blk >= 5;  // blocks 0..4 were overwritten by blocks 16..20
+        const int ring_blk = blk & (int) host.host_ring_mask;
+        for (int kvsel = 0; kvsel < 2; ++kvsel) {
+            for (int h = 0; h < H; ++h) {
+                for (int g = 0; g < G; ++g) {
+                    const float* x = (kvsel ? hv[pos] : hk[pos]).data() + h * D + g * 64;
+                    float amax = 0.f;
+                    for (int t = 0; t < 64; ++t) amax = std::fmax(amax, std::fabs(x[t]));
+                    const uint16_t sb = k::f16_from_f32(amax / 127.0f);
+                    const float sf = k::f32_from_f16(sb);
+                    const long long s_row = ((long long) blk * H + h) * P + off;
+                    if ((kvsel ? hvs : hks)[s_row * G + g] != sb) {
+                        if (bad_ring < 5) std::fprintf(stderr, "FAIL: ring scale mismatch pos=%d kv=%d h=%d g=%d\n", pos, kvsel, h, g);
+                        ++bad_ring;
+                    }
+                    if (code_expected) {
+                        const long long q_row = ((long long) ring_blk * H + h) * P + off;
+                        for (int t = 0; t < 64; ++t) {
+                            int q = sf > 0.f ? (int) std::nearbyint(x[t] / sf) : 0;
+                            q = std::clamp(q, -127, 127);
+                            if ((kvsel ? hvq : hkq)[q_row * D + g * 64 + t] != (int8_t) q) {
+                                if (bad_ring < 5) std::fprintf(stderr, "FAIL: ring code mismatch pos=%d rblk=%d kv=%d h=%d g=%d t=%d\n", pos, ring_blk, kvsel, h, g, t);
+                                ++bad_ring;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (bad_ring) {
+        std::fprintf(stderr, "FAIL: test_kv_q8_write_ring had %ld mismatches\n", bad_ring);
+        ++g_fail;
+    }
+
+    ck(cudaFree(d_table), "free table");
+    ck(cudaFree(host.k_q), "free kq");
+    ck(cudaFree(host.v_q), "free vq");
+    ck(cudaFree(host.k_scale), "free ks");
+    ck(cudaFree(host.v_scale), "free vs");
+    ck(cudaFree(kcur), "free kcur");
+    ck(cudaFree(vcur), "free vcur");
+    ck(cudaFree(step), "free step");
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) if (!std::strcmp(argv[i], "--bench")) return bench();
     k::QsaShapes s = k::qsa_real_shapes();
@@ -185,6 +304,7 @@ int main(int argc, char** argv) {
     // |x - q*sf| <= sf/2 (the stored scale keeps |x|/sf <= 127.06, so no clamping), plus the fp16 rounding of each
     // side: at most 2^-11 relative of a value up to 127*sf, i.e. 127/2048 = 0.062 steps each -> 0.5 + 0.124
     if (!(worst <= 0.5 + 2.0 * 127.0 / 2048.0 + 1e-3)) { std::fprintf(stderr, "FAIL: INT8 vs FP16 error %.3f steps\n", worst); ++g_fail; }
+    test_kv_q8_write_ring();
     std::printf("kv_q8_parity: %s (worst INT8-vs-FP16 error %.3f quantization steps)\n", g_fail ? "FAILED" : "OK", worst);
     return g_fail ? 1 : 0;
 }

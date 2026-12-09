@@ -27,6 +27,8 @@
 
 namespace strata::kernels {
 
+struct KvSsdTier;
+
 /// The host copy of one layer's K/V: device-mapped pointers (UVA) into pinned memory, identity layout
 /// `[block][kv_head][page_size][head_dim]`. All null when the layer is fully resident.
 struct KvHostPools {
@@ -38,6 +40,7 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
+    uint32_t host_ring_mask = 0;  ///< --kv-ssd: non-zero masks k_q/v_q host block writes (power-of-two ring - 1)
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
@@ -97,6 +100,7 @@ struct KvResolveGroups {
     KvStreamMap  map[kKvResolveMaxGroups] = {};
     QsaAttnPools slots[kKvResolveMaxGroups] = {};
     KvHostPools  host[kKvResolveMaxGroups] = {};
+    KvSsdTier*   ssd[kKvResolveMaxGroups] = {};
     int fmt[kKvResolveMaxGroups] = {};
     int first[kKvResolveMaxGroups] = {};
     int ntok[kKvResolveMaxGroups] = {};
