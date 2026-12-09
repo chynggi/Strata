@@ -53,17 +53,32 @@ const int need = s_nmiss < n ? s_nmiss : n;
 `engine/src/q4lite/q4_attn.cu` comment corrected to describe what the code
 actually does (blocks past the last claimable slot stay unmapped and are masked).
 
-## Next steps
+## Next steps (completed 2026-12-09)
 
-1. The fix is committed and both binaries pass. Nothing is outstanding on it.
-2. `python tools/check` is left to CI (user decision, 2026-12-09). If CI is red,
-   the usual suspects are the terminal CLI tests and the config snapshot.
-3. Optional, and the only thing not measured: a live `strata --kv int8 --kv-ssd`
-   run on a model and GPU with a context longer than the resident window. No such
-   model was on this machine, so every result here is from the parity harness.
-4. Delete the git-ignored scratch directory
-   `.superpowers/sdd/2026-12-09-kv-cache-ssd-streaming/` once its ledger is no
-   longer needed. It is not part of the repository.
+1. **Miss-list fix (`7a809d63b`):** Committed and verified.
+2. **CI (`chynggi/Strata`, commit `3d6ee44f9`):**
+   - `Docs`: PASS.
+   - `Checks`: Linux & Windows `cpu CMake preset`, `Python tests/` (1–4),
+     `Python terminal/serve/`, `app-mode install gate`, and `host typecheck + test + build`
+     all PASS. Remaining failures (`Python terminal/tools/` Poly/link-check tests,
+     `Config snapshot`, and `macOS / host`) are pre-existing fork failures already
+     present on the pre-`kv-ssd` merge commit (`48208700358` / `48208700367`).
+3. **Live long-context GPU run (RTX 3060 12 GB, `sm_86`, CUDA 13.3, MSVC 14.51):**
+   - Built `strata-q4-lite` (`0.1.78`) and `q4_kv_ssd_parity` in
+     `build-q4lite-kvssd-cuda` at commit `3d6ee44f9`.
+   - `q4_kv_ssd_parity.exe`: **PASS** (`143,519,744` output values in `1,067` calls,
+     `0` divergent; `ssd_read_mib=1447.00`, `ssd_write_mib=34.18`, `io_errors=0`).
+   - Live needle-in-a-haystack test on `Qwen4-35B-A3B-Compact-abliterated.strata`
+     (`9,972`-token prompt, `--max-ctx 12288`, `--gen 24`, needle `COBALT-9472-FALCON`
+     at tokens 0–25):
+     - Baseline (`--kv int8`, full VRAM): prefill `13.25 s`, decode `58.59 tok/s`.
+     - 3-tier SSD (`--kv int8 --kv-ssd --kv-resident 4096 --kv-ram-mib 64`):
+       prefill `32.52 s`, decode `6.80 tok/s`;
+       `vram_hits=98302 ring_hits=63 ram_l2_hits=11221 ssd_misses=8382 ssd_wait_ms=132.00 ssd_read_mib=269.14 ssd_write_mib=66.50 fast_path_skips=3 io_errors=0`.
+     - **24 / 24 greedy output tokens bit-identical** to full-VRAM `--kv int8`,
+       exact needle recall (`COBALT-9472-FALCON`), and temp files cleanly removed on exit.
+4. **Scratch cleanup:** `.superpowers/sdd/2026-12-09-kv-cache-ssd-streaming/` is not
+   present on this machine (delete on `C:\Users\chynggi\Strata` if no longer needed).
 
 ## Constraints that still apply
 
