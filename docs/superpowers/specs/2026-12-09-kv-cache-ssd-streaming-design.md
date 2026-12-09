@@ -227,3 +227,18 @@ Implementation will be sequenced into three verifiable phases:
 - **Phase 3 — `strata-q4-lite` Dedicated Binary Integration:**
   - Wire `q4_attn.hpp/.cu`, `q4_main.cpp`, `q4_serve.hpp`, `q4_serve_batch.hpp`, and SYCL stub.
   - Verify `strata-q4-lite` CUDA build, greedy output parity (`--kv int8 --kv-ssd` vs baseline `--kv int8`), multi-slot batch decode, and snapshot round-trip.
+
+---
+
+## 8. License & Attribution
+
+All referenced repositories and Strata itself use the **MIT License**:
+- **Strata:** MIT License — `Copyright (c) 2026 Niko1221 and the Strata contributors`
+- **MiniMax MFlashKV (`https://github.com/MiniMax-AI/MFlashKV`):** MIT License — `Copyright (c) 2026 MiniMax-AI`
+- **Basalt (`https://github.com/jesdga95/basalt`, PR #1820 / `polackangry/CONTEXT_FROM_SSD-basalt`):** MIT License — `Copyright (c) 2026 Jesús Gulfo`
+
+### Attribution Policy
+- This implementation is written cleanly for Strata's own QSA / `q4lite` codebase (no MFlashKV RDMA/kernel-module source files are copied).
+- All newly created core files (`kv_ssd_store.*`, `kv_ssd_tier.*`, `kv_ssd_tier_stub.cpp`) will carry Strata's MIT header plus an explicit attribution note referencing MiniMax MFlashKV (MIT, Copyright (c) 2026 MiniMax-AI) and Basalt PR #1820 (MIT, Copyright (c) 2026 Jesús Gulfo / `polackangry`).
+- If any substantial code portions are directly adapted from an MIT-licensed reference, the original copyright and permission notice must be preserved verbatim per the MIT License.
+
