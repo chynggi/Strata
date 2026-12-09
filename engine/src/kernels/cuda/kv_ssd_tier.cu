@@ -629,6 +629,7 @@ __device__ __forceinline__ void ssd_resolve_plan_body(KvStreamMap m, const KvSsd
 
     const int64_t ring_base = dc->ring_base_block;
     const volatile int32_t* l2_tab = td->l2_table;
+    bool wrote_pinned = false;
     for (int k = threadIdx.x; k < placed; k += RT) {
         const int32_t b = m.miss_block[k];
         const int32_t sl = m.miss_slot[k];
@@ -653,9 +654,11 @@ __device__ __forceinline__ void ssd_resolve_plan_body(KvStreamMap m, const KvSsd
                 td->ssd_miss_block[idx] = b;
                 td->ssd_miss_vram_slot[idx] = sl;
                 td->pinned_miss_blocks[idx] = (int64_t) b;
+                wrote_pinned = true;
             }
         }
     }
+    if (wrote_pinned) __threadfence_system();
     __syncthreads();
 
     // 5. Commit counts & ring doorbell if ssd_miss_count > 0.
@@ -1192,7 +1195,7 @@ void kv_ssd_tier_reset(KvSsdTier* t, void* stream) {
         t->last_promote_seq = 0;
         t->pending_promote_count = 0;
         std::memset(const_cast<KvSsdPinnedCtl*>(t->pinned_ctl_host), 0, sizeof(KvSsdPinnedCtl));
-        cudaMemsetAsync(t->dev_ctl, 0, sizeof(KvSsdDevCtl), (cudaStream_t) stream);
+        cudaMemset(t->dev_ctl, 0, sizeof(KvSsdDevCtl));
         ck_fatal("tier_reset");
     }
 }
@@ -1373,6 +1376,11 @@ bool kv_ssd_write_blocks(KvSsdTier* t, int64_t b0, int64_t b1, const void* src_c
     }
     if (b1 == b0) return true;
     if (!src_codes) { err = "kv_ssd_write_blocks: null src_codes"; return false; }
+
+    // Preserve any unflushed write-ring blocks in [flushed_block, b0) before advancing flushed_block to b1.
+    if (b0 > t->flushed_block) {
+        if (!kv_ssd_flush_committed(t, b0, err)) return false;
+    }
 
     KvSsdGlobalState& g = global_state();
     const uint8_t* src = static_cast<const uint8_t*>(src_codes);

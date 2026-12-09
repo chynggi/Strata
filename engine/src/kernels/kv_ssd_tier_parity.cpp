@@ -375,8 +375,38 @@ int main() {
             }
         }
 
-        // Stage / unstage round-trip
+        // Stage / unstage round-trip + write_blocks gap preservation + non-blocking reset counter check
         {
+            // Verify kv_ssd_write_blocks with b0 > flushed_block preserves unflushed ring blocks [flushed_target, b0).
+            int gap_bad = 0;
+            const int64_t gap_b0 = flushed_target + 64;
+            const int64_t gap_b1 = gap_b0 + 16;
+            std::vector<uint8_t> gap_src((size_t) ((gap_b1 - gap_b0) * block_code_bytes), 0x5Au);
+            std::vector<uint8_t> before_gap((size_t) ((gap_b0 - flushed_target) * block_code_bytes));
+            std::vector<uint8_t> after_gap((size_t) ((gap_b0 - flushed_target) * block_code_bytes));
+            if (!k::kv_ssd_read_blocks(tier, flushed_target, gap_b0, before_gap.data(), err) ||
+                !k::kv_ssd_write_blocks(tier, gap_b0, gap_b1, gap_src.data(), err) ||
+                !k::kv_ssd_read_blocks(tier, flushed_target, gap_b0, after_gap.data(), err) ||
+                std::memcmp(before_gap.data(), after_gap.data(), before_gap.size()) != 0) {
+                std::fprintf(stderr, "  write_blocks gap-flush preservation failed: %s\n", err.c_str());
+                ++gap_bad;
+            }
+            // Restore original blocks [gap_b0, gap_b1) so stage_from_tier matches ref.
+            {
+                std::vector<uint8_t> orig_gap((size_t) ((gap_b1 - gap_b0) * block_code_bytes));
+                std::vector<uint8_t> rk((size_t) ((gap_b1 - gap_b0) * half_code_bytes));
+                std::vector<uint8_t> rv((size_t) ((gap_b1 - gap_b0) * half_code_bytes));
+                ck(cudaMemcpy(rk.data(), ref.k_q + (size_t) (gap_b0 * half_code_bytes), rk.size(), cudaMemcpyDeviceToHost), "rk_gap");
+                ck(cudaMemcpy(rv.data(), ref.v_q + (size_t) (gap_b0 * half_code_bytes), rv.size(), cudaMemcpyDeviceToHost), "rv_gap");
+                for (int64_t i = 0; i < gap_b1 - gap_b0; ++i) {
+                    std::memcpy(orig_gap.data() + (size_t) (i * block_code_bytes), rk.data() + (size_t) (i * half_code_bytes), (size_t) half_code_bytes);
+                    std::memcpy(orig_gap.data() + (size_t) (i * block_code_bytes + half_code_bytes), rv.data() + (size_t) (i * half_code_bytes), (size_t) half_code_bytes);
+                }
+                if (!k::kv_ssd_write_blocks(tier, gap_b0, gap_b1, orig_gap.data(), err)) ++gap_bad;
+            }
+            std::printf("  write_blocks gap-flush preservation: %d failures\n", gap_bad);
+            failures += gap_bad;
+
             Int8Pool stg_out;
             stg_out.alloc(n_blocks, s);
             int stg_bad = 0;
@@ -423,6 +453,23 @@ int main() {
             stg_out.free();
             std::printf("  stage/unstage round-trip: %d failures\n", stg_bad);
             failures += stg_bad;
+
+            // Verify kv_ssd_tier_reset on a non-blocking stream does not double-count retired counters.
+            cudaStream_t nb_stream = nullptr;
+            ck(cudaStreamCreateWithFlags(&nb_stream, cudaStreamNonBlocking), "nb_stream");
+            const k::KvSsdCounters c_before = k::kv_ssd_global_counters();
+            k::kv_ssd_tier_reset(tier, nb_stream);
+            const k::KvSsdCounters c_after = k::kv_ssd_global_counters();
+            cudaStreamDestroy(nb_stream);
+            int reset_bad = 0;
+            if (c_after.vram_hits != c_before.vram_hits || c_after.ring_hits != c_before.ring_hits ||
+                c_after.ram_l2_hits != c_before.ram_l2_hits || c_after.ssd_misses != c_before.ssd_misses ||
+                c_after.fast_path_skips != c_before.fast_path_skips) {
+                std::fprintf(stderr, "  tier_reset double-counted counters\n");
+                ++reset_bad;
+            }
+            std::printf("  tier_reset non-blocking counter stability: %d failures\n", reset_bad);
+            failures += reset_bad;
         }
 
         cudaGraphExecDestroy(graph_exec);
