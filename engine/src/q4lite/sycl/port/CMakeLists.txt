@@ -108,7 +108,8 @@ if(Q4LITE_SYCL)
     ${_sy_kc}/qsa_prompt_attn_union.dp.cpp
     ${_sy_kc}/kv_q8.dp.cpp
     ${_sy_kc}/kv_q4.dp.cpp
-    ${_sy_kc}/kv_stream.dp.cpp)
+    ${_sy_kc}/kv_stream.dp.cpp
+    ${engine_root}/src/kernels/kv_ssd_tier_stub.cpp)
 
   add_library(q4lite_gpu STATIC ${_q4_host_srcs} ${_q4_sy_srcs})
   target_include_directories(q4lite_gpu BEFORE PUBLIC

@@ -109,6 +109,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp
                           src/platform/kv_ssd_store.cpp)
+  if(STRATA_ENABLE_CUDA)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/kv_ssd_tier.cu)
+  elseif(STRATA_ENABLE_HIP)
+    target_sources(strata_kernels PRIVATE src/kernels/kv_ssd_tier_stub.cpp)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
@@ -1298,6 +1303,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_stream_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_stream_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
+
+  # 3-tier KV SSD streaming (KvSsdTier): VRAM + Shared RAM L2 + NVMe SSD vs full-VRAM INT8, CUDA graph replay.
+  if(STRATA_ENABLE_CUDA)
+    add_executable(kv_ssd_tier_parity src/kernels/kv_ssd_tier_parity.cpp)
+    target_include_directories(kv_ssd_tier_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(kv_ssd_tier_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target} Threads::Threads)
+    add_test(NAME kv_ssd_tier_parity COMMAND kv_ssd_tier_parity)
+    set_tests_properties(kv_ssd_tier_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  endif()
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).

@@ -129,6 +129,11 @@ add_library(q4lite_gpu STATIC
   q4_verify_bw.cu q4_dflash2_bw.cu
   # Q4-ELASTIC: the experts and the KV pools in virtual memory (core/vmm.hpp)
   q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/vmm.cpp)
+if(Q4LITE_HIP)
+  target_sources(q4lite_gpu PRIVATE ${engine_root}/src/kernels/kv_ssd_tier_stub.cpp)
+else()
+  target_sources(q4lite_gpu PRIVATE ${engine_root}/src/kernels/cuda/kv_ssd_tier.cu)
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
   # the token mixers: Flash-Next kernels at the q4_lite geometry + q4_gdn / q4_attn (q4_mixer_sources.cmake)
   include(${CMAKE_CURRENT_SOURCE_DIR}/q4_mixer_sources.cmake)
