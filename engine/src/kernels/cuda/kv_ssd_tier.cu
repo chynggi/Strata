@@ -1195,7 +1195,9 @@ void kv_ssd_tier_reset(KvSsdTier* t, void* stream) {
         t->last_promote_seq = 0;
         t->pending_promote_count = 0;
         std::memset(const_cast<KvSsdPinnedCtl*>(t->pinned_ctl_host), 0, sizeof(KvSsdPinnedCtl));
-        cudaMemset(t->dev_ctl, 0, sizeof(KvSsdDevCtl));
+        const cudaStream_t cs = static_cast<cudaStream_t>(stream);
+        cudaMemsetAsync(t->dev_ctl, 0, sizeof(KvSsdDevCtl), cs);
+        cudaStreamSynchronize(cs);
         ck_fatal("tier_reset");
     }
 }
