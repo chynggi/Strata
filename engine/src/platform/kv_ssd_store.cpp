@@ -300,6 +300,7 @@ struct KvSsdStore::Impl {
     bool ioring_read_ok = false;
     bool ioring_write_ok = false;
     bool ioring_file_registered = false;
+    bool ioring_buffers_registered = false;
 #else
     int fd = -1;
     bool use_fadvise_dontneed = false;
@@ -323,6 +324,23 @@ struct KvSsdStore::Impl {
     }
 
 #if defined(_WIN32)
+    void invalidate_ioring_locked(bool clear_stat = true) {
+        if (ioring != nullptr) {
+            if (ioring_api.close) {
+                ioring_api.close(ioring);
+            }
+            ioring = nullptr;
+        }
+        ioring_read_ok = false;
+        ioring_write_ok = false;
+        ioring_file_registered = false;
+        ioring_buffers_registered = false;
+        if (clear_stat) {
+            stats.using_ioring = false;
+        }
+        max_wave_ops = 64;
+    }
+
     IoRingHandleRef file_ref() const {
         IoRingHandleRef ref{};
         if (ioring_file_registered) {
@@ -336,18 +354,20 @@ struct KvSsdStore::Impl {
     }
 
     IoRingBufferRef buffer_ref_for(void* ptr, uint32_t len) const {
-        const auto addr = reinterpret_cast<uintptr_t>(ptr);
-        for (size_t i = 0; i < registered_bufs.size(); ++i) {
-            const auto base = reinterpret_cast<uintptr_t>(registered_bufs[i].ptr);
-            const size_t sz = registered_bufs[i].bytes;
-            if (addr >= base && (addr - base) <= sz && len <= sz - (addr - base)) {
-                const uint64_t off = static_cast<uint64_t>(addr - base);
-                if (off <= std::numeric_limits<uint32_t>::max()) {
-                    IoRingBufferRef ref{};
-                    ref.kind = kIoRingRefRegistered;
-                    ref.b.index_and_offset.buffer_index = static_cast<uint32_t>(i);
-                    ref.b.index_and_offset.offset = static_cast<uint32_t>(off);
-                    return ref;
+        if (ioring_buffers_registered) {
+            const auto addr = reinterpret_cast<uintptr_t>(ptr);
+            for (size_t i = 0; i < registered_bufs.size(); ++i) {
+                const auto base = reinterpret_cast<uintptr_t>(registered_bufs[i].ptr);
+                const size_t sz = registered_bufs[i].bytes;
+                if (addr >= base && (addr - base) <= sz && len <= sz - (addr - base)) {
+                    const uint64_t off = static_cast<uint64_t>(addr - base);
+                    if (off <= std::numeric_limits<uint32_t>::max()) {
+                        IoRingBufferRef ref{};
+                        ref.kind = kIoRingRefRegistered;
+                        ref.b.index_and_offset.buffer_index = static_cast<uint32_t>(i);
+                        ref.b.index_and_offset.offset = static_cast<uint32_t>(off);
+                        return ref;
+                    }
                 }
             }
         }
@@ -391,15 +411,12 @@ struct KvSsdStore::Impl {
             HANDLE handles[1] = {file};
             if (SUCCEEDED(ioring_api.register_files(ring, 1, handles, 0xF11E0001u))) {
                 uint32_t submitted = 0;
-                if (FAILED(ioring_api.submit(ring, 1, INFINITE, &submitted))) {
-                    ioring_api.close(ring);
-                    ioring = nullptr;
-                    ioring_read_ok = false;
-                    ioring_write_ok = false;
+                if (FAILED(ioring_api.submit(ring, 1, INFINITE, &submitted)) || submitted != 1) {
+                    invalidate_ioring_locked();
                     return false;
                 }
                 IoRingCqe cqe{};
-                if (SUCCEEDED(ioring_api.pop_cqe(ring, &cqe)) && SUCCEEDED(cqe.result_code)) {
+                if (ioring_api.pop_cqe(ring, &cqe) == S_OK && SUCCEEDED(cqe.result_code)) {
                     ioring_file_registered = true;
                 }
             }
@@ -416,6 +433,7 @@ struct KvSsdStore::Impl {
         if (n == 0) return true;
 
         const IoRingHandleRef fref = file_ref();
+        size_t queued = 0;
         for (size_t i = begin_idx; i < end_idx; ++i) {
             const CoalescedRun& run = runs[i];
             void* buf = (run.bounce_slot >= 0) ? bounce_pool[static_cast<size_t>(run.bounce_slot)]
@@ -435,14 +453,28 @@ struct KvSsdStore::Impl {
                 err = format_hresult(is_write ? "KvSsdStore: BuildIoRingWriteFile failed"
                                               : "KvSsdStore: BuildIoRingReadFile failed",
                                      hr);
+                if (queued > 0) {
+                    // Discard any partially queued SQEs by tearing down the ring so
+                    // subsequent calls fall back cleanly without corrupting CQE accounting.
+                    invalidate_ioring_locked();
+                }
                 return false;
             }
+            ++queued;
         }
 
         uint32_t submitted = 0;
         const HRESULT shr = ioring_api.submit(ioring, static_cast<uint32_t>(n), INFINITE, &submitted);
-        if (FAILED(shr)) {
-            err = format_hresult("KvSsdStore: SubmitIoRing failed", shr);
+        if (FAILED(shr) || submitted != static_cast<uint32_t>(n)) {
+            for (uint32_t d = 0; d < submitted; ++d) {
+                IoRingCqe drain_cqe{};
+                if (ioring_api.pop_cqe(ioring, &drain_cqe) != S_OK) break;
+            }
+            err = FAILED(shr)
+                      ? format_hresult("KvSsdStore: SubmitIoRing failed", shr)
+                      : ("KvSsdStore: SubmitIoRing submitted " + std::to_string(submitted) +
+                         " of " + std::to_string(n) + " ops");
+            invalidate_ioring_locked();
             return false;
         }
 
@@ -451,10 +483,14 @@ struct KvSsdStore::Impl {
         while (completed < n) {
             IoRingCqe cqe{};
             const HRESULT phr = ioring_api.pop_cqe(ioring, &cqe);
-            if (FAILED(phr)) {
-                if (ok) err = format_hresult("KvSsdStore: PopIoRingCompletion failed", phr);
-                ok = false;
-                break;
+            if (phr != S_OK) {
+                if (ok) {
+                    err = (phr == S_FALSE)
+                              ? "KvSsdStore: PopIoRingCompletion returned S_FALSE (missing completion)"
+                              : format_hresult("KvSsdStore: PopIoRingCompletion failed", phr);
+                }
+                invalidate_ioring_locked();
+                return false;
             }
             ++completed;
             if (FAILED(cqe.result_code)) {
@@ -667,15 +703,7 @@ struct KvSsdStore::Impl {
 
     void close_locked() {
 #if defined(_WIN32)
-        if (ioring != nullptr) {
-            if (ioring_api.close) {
-                ioring_api.close(ioring);
-            }
-            ioring = nullptr;
-        }
-        ioring_read_ok = false;
-        ioring_write_ok = false;
-        ioring_file_registered = false;
+        invalidate_ioring_locked(/*clear_stat=*/false);
         if (iocp != nullptr) {
             CloseHandle(iocp);
             iocp = nullptr;
@@ -896,16 +924,19 @@ bool KvSsdStore::register_buffer(void* aligned_buf, size_t bytes, uint32_t& buf_
         }
         uint32_t submitted = 0;
         hr = impl_->ioring_api.submit(impl_->ioring, 1, INFINITE, &submitted);
-        if (FAILED(hr)) {
+        if (FAILED(hr) || submitted != 1) {
             impl_->registered_bufs.pop_back();
+            impl_->invalidate_ioring_locked();
             return false;
         }
         IoRingCqe cqe{};
         hr = impl_->ioring_api.pop_cqe(impl_->ioring, &cqe);
-        if (FAILED(hr) || FAILED(cqe.result_code)) {
+        if (hr != S_OK || FAILED(cqe.result_code)) {
             impl_->registered_bufs.pop_back();
+            impl_->ioring_buffers_registered = false;
             return false;
         }
+        impl_->ioring_buffers_registered = true;
     }
 #endif
 
