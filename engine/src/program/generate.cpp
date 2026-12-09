@@ -4557,7 +4557,7 @@ int main(int argc, char** argv) {
             o.resident_headroom = o.ram_keep;
     }
     if (o.kv_ssd) {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
         std::fprintf(stderr, "strata generate: --kv-ssd is currently supported on CUDA only\n");
         return 2;
 #endif
@@ -18826,6 +18826,7 @@ int main(int argc, char** argv) {
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
             pc.window(S, A);
+            if (o.kv_ssd) log_kv_ssd_telemetry("strata batch", /*force=*/false);
             if (!batch_on() && bt_windows > 0) {
                 const double w = (double) bt_windows, wall = msd(bt_start, Clock::now());
                 pc.flush(wall, pc_ex());
@@ -18878,6 +18879,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
                                  (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
                                  100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+                if (o.kv_ssd) log_kv_ssd_telemetry("strata batch", /*force=*/true);
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
             }
@@ -27192,6 +27194,7 @@ int main(int argc, char** argv) {
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);
+            if (o.kv_ssd) log_kv_ssd_telemetry("strata generate", /*force=*/false);
         }
         // the last commit (set_commit_async) before anything reads the session again
         if (!ver.wait_commit(err)) {
@@ -27471,7 +27474,6 @@ int main(int argc, char** argv) {
             std::printf("%-24s %lld cells in VRAM, %lld grows, %lld trims, %lld experts given up, %lld refilled\n",
                         "  elastic K/V", (long long) kvg.cells, (long long) kvg.grows, (long long) kvg.trims,
                         (long long) kvg.evicted, (long long) kvg.refilled);
-        if (o.kv_ssd) log_kv_ssd_telemetry("strata generate", /*force=*/true);
         if (tgraph.captured && tgraph.calls > 0) {
             const double per = (double) tgraph.calls;
             std::printf("%-24s wait for rings %.3f  pool %.3f ms/token  (%lld flushes over %lld positions)\n",
@@ -27502,6 +27504,7 @@ int main(int argc, char** argv) {
                         pool_positions, gr.ms_host / perlap);
         }
     }
+    if (o.kv_ssd) log_kv_ssd_telemetry("strata generate", /*force=*/true);
 
     if (dump != nullptr) std::printf("%-24s %s\n", "logits dumped", o.dump_logits.c_str());
 
