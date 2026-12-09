@@ -756,6 +756,10 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+void qsa_set_kv_ssd(bool, uint64_t, const std::string&) {}
+bool qsa_kv_ssd() { return false; }
+uint64_t qsa_kv_ssd_ram_mib() { return 2048; }
+std::string qsa_kv_ssd_dir() { return {}; }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);

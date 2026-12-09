@@ -74,6 +74,7 @@
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
@@ -848,6 +849,9 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    bool kv_ssd = false;               ///< 3-tier NVMe SSD KV cache (VRAM -> shared RAM L2 -> SSD)
+    int64_t kv_ram_mib = 2048;         ///< shared pinned RAM L2 budget in MiB for --kv-ssd (min 64)
+    std::string kv_ssd_dir;            ///< directory for temporary --kv-ssd backing files (default OS temp dir)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -1283,6 +1287,9 @@ void usage() {
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
+                 "  --kv-ssd             3-tier NVMe SSD KV cache (VRAM -> shared RAM L2 -> SSD; requires --kv int8)\n"
+                 "  --kv-ram-mib N       shared pinned RAM L2 budget in MiB for --kv-ssd (default 2048, min 64)\n"
+                 "  --kv-ssd-dir DIR     directory for temporary --kv-ssd backing files (default OS temp dir)\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
@@ -3809,6 +3816,27 @@ void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<in
 // with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
 static bool g_deterministic = false;
 
+static void log_kv_ssd_telemetry(const char* prefix, bool force) {
+    static auto last_log = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && std::chrono::duration<double>(now - last_log).count() < 10.0) return;
+    last_log = now;
+    const strata::kernels::KvSsdCounters sc = strata::kernels::kv_ssd_global_counters();
+    std::fprintf(stderr, "%s: KV SSD: vram_hits=%llu ring_hits=%llu ram_l2_hits=%llu "
+                         "ssd_misses=%llu ssd_wait_ms=%.2f ssd_read_mib=%.2f ssd_write_mib=%.2f "
+                         "fast_path_skips=%llu io_errors=%llu\n",
+                 prefix,
+                 (unsigned long long) sc.vram_hits,
+                 (unsigned long long) sc.ring_hits,
+                 (unsigned long long) sc.ram_l2_hits,
+                 (unsigned long long) sc.ssd_misses,
+                 (double) sc.ssd_wait_us / 1000.0,
+                 (double) sc.ssd_read_bytes / 1048576.0,
+                 (double) sc.ssd_write_bytes / 1048576.0,
+                 (unsigned long long) sc.fast_path_skips,
+                 (unsigned long long) sc.io_errors);
+}
+
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
@@ -3818,6 +3846,9 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    struct KvSsdShutdownGuard {
+        ~KvSsdShutdownGuard() { strata::kernels::kv_ssd_global_shutdown(); }
+    } kv_ssd_shutdown_guard;
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(std::getenv("STRATA_PIPED_MTP"), std::getenv("STRATA_BATCH_SELF_COMMIT"))) {
@@ -4110,6 +4141,9 @@ int main(int argc, char** argv) {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-ssd") o.kv_ssd = true;
+        else if (a == "--kv-ram-mib") o.kv_ram_mib = std::atoll(next("--kv-ram-mib"));
+        else if (a == "--kv-ssd-dir") o.kv_ssd_dir = next("--kv-ssd-dir");
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -4521,6 +4555,20 @@ int main(int argc, char** argv) {
         const char* hv = std::getenv("STRATA_RESIDENT_HEADROOM_GIB");
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
+    }
+    if (o.kv_ssd) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+        std::fprintf(stderr, "strata generate: --kv-ssd is currently supported on CUDA only\n");
+        return 2;
+#endif
+        if (o.kv != "int8") {
+            std::fprintf(stderr, "strata generate: --kv-ssd requires --kv int8\n");
+            return 2;
+        }
+    }
+    if (o.kv_ram_mib < 64) {
+        std::fprintf(stderr, "strata generate: --kv-ram-mib must be >= 64\n");
+        return 2;
     }
     struct Rdna23UserEnv {
         bool attn_lanecell = false;
@@ -5453,6 +5501,10 @@ int main(int argc, char** argv) {
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
         return 2;
+    }
+    if (o.kv_ssd) {
+        if (o.kv_resident == 0) o.kv_resident = 20480;
+        strata::core::qsa_set_kv_ssd(true, (uint64_t) o.kv_ram_mib, o.kv_ssd_dir);
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
@@ -8395,11 +8447,23 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM\n",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            if (o.kv_ssd) {
+                const uint64_t l2_bytes = strata::kernels::kv_ssd_global_ram_bytes();
+                const uint64_t tier_bytes = strata::core::qsa_kv_host_bytes();
+                std::fprintf(stderr, "strata generate: KV SSD streaming: %lld of %lld cells per QSA layer in VRAM, "
+                                     "%.2f GiB shared RAM L2 + %.2f GiB pinned scales/ring\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context,
+                             (double) l2_bytes / 1073741824.0,
+                             (double) tier_bytes / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+            }
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -17181,6 +17245,12 @@ int main(int argc, char** argv) {
                 loop_info_s = lbuf;
             }
 #endif
+            std::string kv_ssd_info_s;
+            if (o.kv_ssd) {
+                char kbuf[96];
+                std::snprintf(kbuf, sizeof kbuf, " kv_ssd=1 kv_ram_mib=%lld", (long long) o.kv_ram_mib);
+                kv_ssd_info_s = kbuf;
+            }
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
@@ -17189,9 +17259,9 @@ int main(int argc, char** argv) {
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d "
 #ifdef STRATA_WITH_LOOP
-                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
+                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s%s engine=" STRATA_VERSION "\n",
 #else
-                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
+                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
 #endif
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -17215,9 +17285,10 @@ int main(int argc, char** argv) {
                                        " batch_groups=" + std::to_string(o.batch_groups) +
 #ifdef STRATA_WITH_LOOP
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
-                        loop_info_s.c_str());
+                        loop_info_s.c_str(), kv_ssd_info_s.c_str());
 #else
-                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
+                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
+                        kv_ssd_info_s.c_str());
 #endif
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
@@ -17232,6 +17303,11 @@ int main(int argc, char** argv) {
                 M.engine("expert_cache_request", o.expert_cache < 0 ? "auto" : std::to_string(o.expert_cache));
                 M.budget("max_context", (int64_t) o.max_context);
                 M.budget("kv_resident_cells", (int64_t) o.kv_resident);
+                if (o.kv_ssd) {
+                    M.engine("kv_ssd", "1");
+                    M.budget("kv_ram_mib", (int64_t) o.kv_ram_mib);
+                    M.budget("kv_ssd_host_bytes", (int64_t) (strata::kernels::kv_ssd_global_ram_bytes() + strata::core::qsa_kv_host_bytes()));
+                }
                 M.budget("expert_slots_all", slots_all);
                 M.budget("expert_cache_all_mib", mib_all);
                 M.budget("expert_slots_primary", slots_primary);
@@ -23969,6 +24045,7 @@ int main(int argc, char** argv) {
                         eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outp[(size_t) i]) != o.eos_ids.end();
                     }
                     std::fflush(stdout);
+                    if (o.kv_ssd) log_kv_ssd_telemetry("strata serve", /*force=*/false);
                     if (nf) finish = "nonfinite";
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
@@ -24733,6 +24810,7 @@ int main(int argc, char** argv) {
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
                 std::fflush(stdout);
+                if (o.kv_ssd) log_kv_ssd_telemetry("strata serve", /*force=*/false);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
@@ -25548,6 +25626,7 @@ int main(int argc, char** argv) {
                              (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
+            if (o.kv_ssd) log_kv_ssd_telemetry("strata serve", /*force=*/true);
             if (sfx_windows > 0)
                 std::fprintf(stderr, "strata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
@@ -26099,6 +26178,23 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: the sampler returned %d, outside 0..%lld\n", next,
                          (long long) (n_vocab - 1));
             return 1;
+        }
+        if (o.kv_ssd) {
+            const int64_t page_size = strata::core::qsa_shapes(g).page_size;
+            const int64_t committed_blocks = (pos + 1) / page_size;
+            if (committed_blocks > 0 && (pos + 1) % page_size == 0) {
+                std::string flush_err;
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+                    const auto& qst = ss.qsa_states[ss.qsa_ord0 + j];
+                    if (qst.ssd_tier != nullptr &&
+                        !strata::kernels::kv_ssd_flush_committed(qst.ssd_tier, committed_blocks, flush_err)) {
+                        std::fprintf(stderr, "strata generate: kv_ssd_flush_committed failed at layer %lld pos %lld: %s\n",
+                                     (long long) (ss.qsa_ord0 + j), (long long) pos, flush_err.c_str());
+                        return 1;
+                    }
+                }
+            }
+            log_kv_ssd_telemetry("strata generate", /*force=*/false);
         }
         {
             // **TWO DEVICE-WIDE SYNCS FOR FOUR BYTES.**  `sample_tokens(nullptr)` ends in
@@ -27375,6 +27471,7 @@ int main(int argc, char** argv) {
             std::printf("%-24s %lld cells in VRAM, %lld grows, %lld trims, %lld experts given up, %lld refilled\n",
                         "  elastic K/V", (long long) kvg.cells, (long long) kvg.grows, (long long) kvg.trims,
                         (long long) kvg.evicted, (long long) kvg.refilled);
+        if (o.kv_ssd) log_kv_ssd_telemetry("strata generate", /*force=*/true);
         if (tgraph.captured && tgraph.calls > 0) {
             const double per = (double) tgraph.calls;
             std::printf("%-24s wait for rings %.3f  pool %.3f ms/token  (%lld flushes over %lld positions)\n",
