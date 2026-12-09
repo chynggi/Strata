@@ -1,6 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
@@ -579,6 +580,197 @@ void full_session(int fmt, int mode, int experts) {
     check(spare==a.checkpoints[0].dead,"checkpoint rebuilds spare row over a later completed block");
     check(ss.ple_prev[0]==2 && ss.ple_prev[1]==3,"checkpoint PLE token window");
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+struct SsdFixture {
+    ModelGeometry g;
+    QsaState state;
+    std::vector<void*> device;
+    size_t half_b = 0, blk_b = 0, scale_b = 0, pooled_b = 0;
+
+    template<class T> void alloc(T*& p, size_t n) {
+        if (!n) return;
+        void* raw = nullptr;
+        cuda_check(cudaMalloc(&raw, n));
+        device.push_back(raw);
+        p = static_cast<T*>(raw);
+    }
+    explicit SsdFixture(int64_t n_pages) {
+        auto s = qsa_real_shapes();
+        s.n_head_kv = g.n_head_kv;
+        s.head_dim = g.head_dim;
+        state.kv_mode = 1;
+        state.kv_int8 = true;
+        state.n_pages = n_pages;
+        state.n_slots = 4;
+        state.max_cells = n_pages * s.page_size;
+        state.idx_pooled_rows = state.max_cells / s.idx_block + 2;
+        const size_t rows = (size_t) (s.n_head_kv * s.page_size);
+        half_b = rows * (size_t) s.head_dim;
+        blk_b = 2 * half_b;
+        scale_b = rows * (size_t) (s.head_dim / 64) * 2;
+        pooled_b = (size_t) state.idx_pooled_rows * (size_t) g.idx_key_dim * sizeof(float);
+        alloc(state.k_q, (size_t) state.n_slots * half_b);
+        alloc(state.v_q, (size_t) state.n_slots * half_b);
+        alloc(state.k_scale, (size_t) state.n_slots * scale_b);
+        alloc(state.v_scale, (size_t) state.n_slots * scale_b);
+        alloc(state.idx_pooled, pooled_b);
+        state.idx_pooled_allocation = state.idx_pooled;
+        state.idx_pooled_allocation_bytes = pooled_b;
+        alloc(state.page_table, (size_t) state.n_pages * sizeof(int32_t));
+        auto& m = state.map;
+        m.page_table = state.page_table;
+        m.n_blocks = state.n_pages;
+        m.n_slots = state.n_slots;
+        alloc(m.slot_block, (size_t) state.n_slots * 4);
+        alloc(m.slot_stamp, (size_t) state.n_slots * 4);
+        alloc(m.slot_ref, (size_t) state.n_slots * 4);
+        alloc(m.miss_block, (size_t) state.n_slots * 4);
+        alloc(m.miss_slot, (size_t) state.n_slots * 4);
+        alloc(m.ctl, kKvCtlInts * 4);
+        std::string e;
+        state.ssd_tier = kv_ssd_tier_create(state.n_pages, state.n_slots, s, state.host, e);
+        check(state.ssd_tier != nullptr, "kv_ssd_tier_create for snapshot test");
+    }
+    void fill_pattern(uint8_t salt, int64_t upto) {
+        const int64_t page = qsa_real_shapes().page_size;
+        const int64_t full_blocks = upto / page;
+        const bool has_tail = (upto % page) != 0;
+        const int64_t total_blocks = (upto + page - 1) / page;
+        kv_ssd_tier_reset(state.ssd_tier, nullptr);
+        kv_stream_reset(state.map, nullptr);
+        std::string e;
+        if (full_blocks > 0) {
+            std::vector<uint8_t> packed((size_t) full_blocks * blk_b);
+            for (int64_t b = 0; b < full_blocks; ++b) {
+                for (size_t j = 0; j < half_b; ++j) {
+                    packed[(size_t) b * blk_b + j] = (uint8_t) (salt + b * 13 + j * 7 + j / 127);
+                    packed[(size_t) b * blk_b + half_b + j] = (uint8_t) (salt + 31 + b * 17 + j * 5 + j / 131);
+                }
+            }
+            check(kv_ssd_write_blocks(state.ssd_tier, 0, full_blocks, packed.data(), e), "fill full blocks");
+        }
+        if (has_tail) {
+            const int64_t tb = full_blocks;
+            const size_t ring_off = (size_t) (tb & (int64_t) kKvSsdWriteRingMask) * half_b;
+            std::vector<uint8_t> tk(half_b), tv(half_b);
+            for (size_t j = 0; j < half_b; ++j) {
+                tk[j] = (uint8_t) (salt + tb * 13 + j * 7 + j / 127);
+                tv[j] = (uint8_t) (salt + 31 + tb * 17 + j * 5 + j / 131);
+            }
+            cuda_check(cudaMemcpy(reinterpret_cast<uint8_t*>(state.host.k_q) + ring_off, tk.data(), half_b, cudaMemcpyDefault));
+            cuda_check(cudaMemcpy(reinterpret_cast<uint8_t*>(state.host.v_q) + ring_off, tv.data(), half_b, cudaMemcpyDefault));
+        }
+        if (total_blocks > 0) {
+            std::vector<uint8_t> ks((size_t) total_blocks * scale_b), vs((size_t) total_blocks * scale_b);
+            for (size_t j = 0; j < ks.size(); ++j) {
+                ks[j] = (uint8_t) (salt + 61 + j * 3);
+                vs[j] = (uint8_t) (salt + 97 + j * 11);
+            }
+            cuda_check(cudaMemcpy(state.host.k_scale, ks.data(), ks.size(), cudaMemcpyDefault));
+            cuda_check(cudaMemcpy(state.host.v_scale, vs.data(), vs.size(), cudaMemcpyDefault));
+        }
+        std::vector<uint8_t> pooled(pooled_b);
+        for (size_t j = 0; j < pooled.size(); ++j) pooled[j] = (uint8_t) (salt + 123 + j * 7);
+        cuda_check(cudaMemcpy(state.idx_pooled, pooled.data(), pooled.size(), cudaMemcpyDefault));
+        cuda_check(cudaDeviceSynchronize());
+    }
+    ~SsdFixture() {
+        if (state.ssd_tier) kv_ssd_tier_destroy(state.ssd_tier);
+        for (void* p : device) cudaFree(p);
+    }
+};
+
+void test_kv_ssd_tier_snapshots() {
+    std::string err;
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "strata_kv_ssd_snap_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // 1 MiB shared L2 = 256 blocks of 4 KiB; 320 blocks forces real SSD spill + L2 + write-ring tail.
+    check(kv_ssd_global_init({1, tmp_dir.string()}, err), "kv_ssd_global_init for snapshot test");
+
+    {
+        // 320 pages = 1280 cells (> 256 L2 blocks so SSD spill is exercised)
+        SsdFixture f(320), f2(320);
+        for (int64_t upto : std::array<int64_t, 6>{0, 1, 4, 17, 1024, 1277}) {
+            ConversationKv a, b, restored;
+            f.fill_pattern(19, upto);
+            check(conversation_kv_save(a, f.state, f.g, upto, true, err), "ssd save A");
+            check(a.bytes() == conversation_kv_bytes(f.state, f.g, upto, true), "ssd size estimate matches");
+            f.fill_pattern(183, upto);
+            check(conversation_kv_save(b, f.state, f.g, upto, true, err), "ssd save B");
+            check(upto == 0 || !equal(a, b), "ssd pattern differs");
+            check(conversation_kv_restore(a, f.state, f.g, upto, true, err), "ssd restore A over B");
+            cuda_check(cudaDeviceSynchronize());
+            check(conversation_kv_save(restored, f.state, f.g, upto, true, err), "ssd read back restored A");
+            check(equal(a, restored), "ssd A/B/A byte-exact round-trip");
+            uint64_t fp = 0;
+            check(conversation_kv_verify(a, f.state, f.g, upto, true, fp, err), "ssd verify restored A");
+
+            // Streamed disk-save source (unaligned split across block boundaries)
+            SessionKvSource src;
+            check(conversation_kv_source(src, f.state, f.g, upto, true, err), "ssd conversation_kv_source");
+            const std::array<const ConversationBuffer*, 5> parts = {&a.k, &a.v, &a.k_scale, &a.v_scale, &a.pooled};
+            for (size_t i = 0; i < 5; ++i) {
+                check(src.sizes[i] == parts[i]->size(), "ssd source part size");
+                std::vector<uint8_t> got(src.sizes[i]), want(src.sizes[i]);
+                const size_t split = src.sizes[i] > 137 ? (src.sizes[i] / 2 + 137) : src.sizes[i] / 2;
+                check(src.read(i, 0, got.data(), split) && src.read(i, split, got.data() + split, src.sizes[i] - split),
+                      "ssd source split read");
+                check(parts[i]->read(want.data(), 0, want.size()) && got == want, "ssd source bytes match image");
+            }
+
+            // Direct SSD-to-SSD copy
+            check(conversation_kv_copy(f.state, f2.state, f.g, upto, true, err), "ssd-to-ssd conversation_kv_copy");
+            cuda_check(cudaDeviceSynchronize());
+            ConversationKv copied;
+            check(conversation_kv_save(copied, f2.state, f2.g, upto, true, err), "ssd read back copied state");
+            check(equal(a, copied), "ssd-to-ssd copy byte-exact");
+        }
+
+        // Prefix restore with partial tail block (captured=1277 -> restore prefix upto=1029: 257 full + 1 partial tail)
+        f.fill_pattern(47, 1277);
+        ConversationKv full_img, prefix_ref, prefix_rt;
+        check(conversation_kv_save(full_img, f.state, f.g, 1277, true, err), "ssd save full for prefix");
+        check(conversation_kv_save(prefix_ref, f.state, f.g, 1029, true, err), "ssd save prefix ref");
+        f.fill_pattern(211, 1277);
+        check(conversation_kv_restore_prefix(full_img, f.state, f.g, 1277, 1029, true, err), "ssd restore_prefix");
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(prefix_rt, f.state, f.g, 1029, true, err), "ssd read back prefix");
+        check(equal(prefix_ref, prefix_rt), "ssd restore_prefix byte-exact including partial tail");
+        // Verify partial tail block 257 landed in write-ring slot (257 & mask)
+        const size_t tail_ring_off = (size_t) (257 & (int64_t) kKvSsdWriteRingMask) * f.half_b;
+        std::vector<uint8_t> ring_k(f.half_b), exp_k(f.half_b);
+        cuda_check(cudaMemcpy(ring_k.data(), reinterpret_cast<const uint8_t*>(f.state.host.k_q) + tail_ring_off,
+                              f.half_b, cudaMemcpyDefault));
+        check(prefix_ref.k.read(exp_k.data(), 257 * f.half_b, f.half_b) && ring_k == exp_k,
+              "ssd restore_prefix placed partial tail in write-ring");
+
+        // Incremental save with unchanged_tokens
+        ConversationKv inc = prefix_ref;
+        size_t reused = 0;
+        check(conversation_kv_save(inc, f.state, f.g, 1029, true, err, 515, &reused), "ssd incremental save");
+        check(reused > 0 && equal(inc, prefix_ref), "ssd incremental save reuses prefix and matches full save");
+
+        // Swap prepare refuses ssd_tier cleanly (falls back to save+restore)
+        SessionState ss;
+        ss.max_cells = f.state.max_cells;
+        ss.qsa_states = &f.state;
+        ss.qsa_alloc = 1;
+        SavedConversation incoming;
+        incoming.kv.push_back(full_img);
+        incoming.live.ids.assign(1277, 1);
+        ConversationSwapPlan plan;
+        check(!conversation_kv_swap_prepare(plan, incoming, ss, f.g, nullptr, 1029, err),
+              "ssd conversation_kv_swap_prepare refuses raw host exchange");
+    }
+
+    kv_ssd_global_shutdown();
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+#endif
 }
 
 int main() {
@@ -692,5 +884,8 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    test_kv_ssd_tier_snapshots();
+#endif
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }
