@@ -58,11 +58,11 @@ public:
         use_halo_ = halo_q4_on(opt.device);
         use_batched_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_BATCH_MIXERS", true);
         use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
-        use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
+        use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr && !attn_kv_ssd();   // (--kv-ssd: the tiered states, not the paged arena)
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
         int kv_fmt = opt.kv_format;
-        if (halo_q4_fast(opt.device) && S_ >= 2 && opt.kv_elastic == nullptr) {
+        if (halo_q4_fast(opt.device) && S_ >= 2 && opt.kv_elastic == nullptr && !attn_kv_ssd()) {   // (--kv-ssd keeps --kv int8)
             kv_fmt = StrixRadixPagedArena::pick_kv_format_for_budget(as_, n_a, S_, max_ctx_, kv_fmt, opt.device);
         }
         if (!attn_set_kv_format(kv_fmt)) { err = "unknown --kv format"; return false; }

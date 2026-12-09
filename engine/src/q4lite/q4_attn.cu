@@ -291,9 +291,12 @@ struct SsdStage {
     uint16_t* v_scale = nullptr;
     int32_t* table = nullptr;
     size_t pages = 0;
+    size_t bytes = 0;
     int users = 0;
 };
 SsdStage g_stage;
+uint64_t g_ssd_tier_host_bytes = 0;   // pinned host bytes of the live tiers (write-rings, scales, staging), without the shared L2
+uint64_t g_ssd_staged_calls = 0;      // attn_run calls that ran through the staging pool (attn_kv_ssd_staged_calls)
 std::mutex g_ssd_mu;
 std::unordered_map<const K::KvSsdTier*, int64_t> g_ssd_flushed;   // blocks each tier was told are final (attn_kv_ssd_commit / the staged prompt path)
 
@@ -320,6 +323,7 @@ bool ssd_stage_ensure(const AttnShape& s, size_t pages, std::string& err) {
     g_stage.v_scale = (uint16_t*) p; p += al16(cells * (s.hd / 64) * 2);
     g_stage.table = (int32_t*) p;
     g_stage.pages = pages;
+    g_stage.bytes = bytes;
     g_stage.users = users;
     std::vector<int32_t> tab(pages);
     for (size_t i = 0; i < pages; ++i) tab[i] = (int32_t) i;
@@ -668,6 +672,7 @@ bool attn_state_assign_ssd(const AttnShape& s, int max_ctx, void* base, AttnStat
         return false;
     }
     ++g_stage.users;
+    g_ssd_tier_host_bytes += K::kv_ssd_tier_host_bytes(o.ssd_tier);
     g_ssd_flushed.erase(o.ssd_tier);
     K::kv_stream_reset(o.kv_map, nullptr);
     K::kv_ssd_tier_reset(o.ssd_tier, nullptr);
@@ -680,6 +685,8 @@ void attn_state_free(AttnState& st) {
     cudaDeviceSynchronize();
     std::lock_guard<std::mutex> lk(g_ssd_mu);
     g_ssd_flushed.erase(st.ssd_tier);
+    const uint64_t hb = K::kv_ssd_tier_host_bytes(st.ssd_tier);
+    g_ssd_tier_host_bytes = g_ssd_tier_host_bytes >= hb ? g_ssd_tier_host_bytes - hb : 0;
     K::kv_ssd_tier_destroy(st.ssd_tier);
     st.ssd_tier = nullptr;
     st.kv_host = K::KvHostPools{};
@@ -702,6 +709,10 @@ bool attn_kv_ssd_commit(const AttnState& st, int committed_cells, cudaStream_t s
     ssd_mark_flushed(st.ssd_tier, blocks);
     return true;
 }
+
+uint64_t attn_kv_ssd_vram_bytes() { return g_stage.bytes; }
+uint64_t attn_kv_ssd_host_bytes() { return g_ssd_tier_host_bytes + (g_kv_ssd ? K::kv_ssd_global_ram_bytes() : 0); }
+uint64_t attn_kv_ssd_staged_calls() { return g_ssd_staged_calls; }
 
 int attn_kv_ssd_max_rows(const AttnState& st) {
     if (!st.ssd_tier) return 1 << 30;
@@ -838,6 +849,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         stg.kv_resident_pages = 0;
         if (!g_stage.base || g_stage.pages < (size_t) st.max_ctx / 4) { err = "attn_run: --kv-ssd staging pool missing"; return false; }
         const K::QsaAttnPools sp = pools_of(stg);
+        ++g_ssd_staged_calls;
         if (!K::kv_ssd_stage_from_tier(st.ssd_tier, sp, (pos0 + 3) / 4, q, stream, err)) return false;
         if (!attn_run(s, w, stg, sc, q_proj, k_proj, v_proj, idx_qk, N, pos0, out, stream, err, opt, vb)) return false;
         if (vb) {

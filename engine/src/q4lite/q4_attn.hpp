@@ -108,6 +108,11 @@ bool attn_kv_ssd_commit(const AttnState& st, int committed_cells, cudaStream_t s
 // --kv-ssd: the query rows one call may resolve into the state's VRAM window (each row's selection names up to cap / 4 + 2 blocks); a large number without the tier.
 // attn_run stages longer calls; a graph window of more rows is not offered (Mixers::window_graph_ok).
 int attn_kv_ssd_max_rows(const AttnState& st);
+// --kv-ssd accounting: VRAM of the prompt staging pool, pinned host bytes of the tiers + the shared RAM L2 (0 / 0 without --kv-ssd), and the attn_run calls
+// that ran staged (tests)
+uint64_t attn_kv_ssd_vram_bytes();
+uint64_t attn_kv_ssd_host_bytes();
+uint64_t attn_kv_ssd_staged_calls();
 
 // per-call scratch for up to max_n tokens
 struct AttnScratch {

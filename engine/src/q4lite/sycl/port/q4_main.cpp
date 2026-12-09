@@ -166,6 +166,10 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
         else if (a == "--version") o.version = true;
+        else if (a == "--kv-ssd" || a == "--kv-ram-mib" || a == "--kv-ssd-dir" || a == "--kv-resident") {   // the 3-tier SSD KV cache is the CUDA engine's (src/q4lite)
+            std::fprintf(stderr, "--kv-ssd is currently supported on CUDA only\n");
+            return false;
+        }
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
             if (ar > 0) { w += " "; w += next(); }

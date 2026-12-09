@@ -9,7 +9,8 @@
 // src/q4lite/q4_kv_ssd_parity.cpp - strata-q4-lite's --kv-ssd attention against the full-VRAM INT8 attention (--kv int8), bit for bit, with
 // no model file: synthetic projections and gammas at the q4_lite geometry.  The context is longer than the VRAM window and the shared RAM L2
 // is 1 MiB (256 blocks), so the write-ring, the L2 and the SSD files all serve blocks.  Covered: attn_run (prompt chunks through the staging
-// pool, a one-row run through the resolve, verify windows + attn_rollback), attn_decode_dev, attn_decode_batch_slots (two slots, grouped resolve).
+// pool, a one-row run through the resolve, verify windows + attn_rollback), attn_decode_dev, attn_decode_batch_slots (two slots, grouped resolve);
+// then a second pass with a 3-row window: attn_run with 2..3 rows resolved and 4 staged, attn_window_dev + commit, attn_window_tree_dev + commit.
 // Usage: q4_kv_ssd_parity [DIR] (the folder of the tier's temporary files; default: the OS temporary folder).
 
 #include "q4_attn.hpp"
@@ -158,7 +159,7 @@ int main(int argc, char** argv) {
     };
     auto commit = [&](const AttnState& st, int cells, const char* what) { ok(attn_kv_ssd_commit(st, cells, cs, err), err, what); };
 
-    // ---- 1. attn_run: prompt chunks (the staging path for N > 16, the resolve path for N <= 16), odd lengths so blocks end mid-chunk
+    // ---- 1. attn_run: prompt chunks (the staging path above attn_kv_ssd_max_rows = 1 here, the resolve path for N = 1), odd lengths so blocks end mid-chunk
     int pos = 0;
     const int chunks[] = {1024, 1024, 7, 1024, 13, 1021, 1024, 1024, 3, 1024, 1024, 517, 16, 1};
     for (const int n : chunks) {
@@ -255,12 +256,123 @@ int main(int argc, char** argv) {
     }
     std::printf("  attn_decode_batch_slots: %d steps of 2 slots, contexts %d and %d\n", n_batch, bpos[0], bpos[1]);
 
+    // ---- 4. a wider VRAM window (8192 cells = 2048 slots = 3 rows of selections) on a longer context: the multi-row resolve of attn_run,
+    // attn_window_dev + attn_window_commit_dev and attn_window_tree_dev + attn_window_commit_tree_dev, without staging
+    int failures = 0;
+    {
+        constexpr int kResident2 = 8192;
+        attn_set_kv_ssd(true, kResident2, 64, ssd_dir);
+        AttnState ref2, ssd2;
+        const size_t sb2 = attn_state_bytes_ssd(s, kMaxCtx);
+        ok(attn_state_assign(s, kMaxCtx, dalloc(rb), ref2), "", "attn_state_assign (pass 2)");
+        ok(attn_state_assign_ssd(s, kMaxCtx, dalloc(sb2), ssd2, err), err, "attn_state_assign_ssd (pass 2)");
+        attn_state_reset(s, ref2, cs);
+        attn_state_reset(s, ssd2, cs);
+        const int rows = attn_kv_ssd_max_rows(ssd2);
+        std::printf("  pass 2: window %d cells (%d slots), %d rows per resolve\n", kResident2, ssd2.kv_resident_pages, rows);
+        if (!ssd2.ssd_tier || rows != 3) { std::fprintf(stderr, "  pass 2: expected a tier with 3 rows, got %d\n", rows); ++failures; }
+        AttnVerifyBuf vb2[2];
+        AttnWinDev wd[2];
+        for (int k = 0; k < 2; ++k) {
+            ok(attn_verify_assign(s, dalloc(attn_verify_bytes(s)), vb2[k]), "", "attn_verify_assign (pass 2)");
+            ok(attn_win_dev_assign(s, dalloc(attn_win_dev_bytes(s)), wd[k]), "", "attn_win_dev_assign");
+        }
+        int32_t* d_keep = (int32_t*) dalloc(4);
+        int32_t* d_pos0 = (int32_t*) dalloc(4);
+        int32_t* d_depth = (int32_t*) dalloc(16 * 4);
+        int32_t* d_anc = (int32_t*) dalloc(16 * 16 * 4);
+        int32_t* d_slots = (int32_t*) dalloc(16 * 4);
+        {   // a linear tree: node i at depth i, its ancestors 0..i, the kept path 0..keep-1
+            std::vector<int32_t> dep(16), anc(16 * 16), sl(16);
+            for (int i = 0; i < 16; ++i) { dep[i] = i; sl[i] = i; for (int j = 0; j < 16; ++j) anc[i * 16 + j] = j; }
+            ck(cudaMemcpy(d_depth, dep.data(), 64, cudaMemcpyHostToDevice), "depth");
+            ck(cudaMemcpy(d_anc, anc.data(), anc.size() * 4, cudaMemcpyHostToDevice), "anc");
+            ck(cudaMemcpy(d_slots, sl.data(), 64, cudaMemcpyHostToDevice), "win slots");
+        }
+        auto set_dev = [&](int32_t* d, int v) { ck(cudaMemcpy(d, &v, 4, cudaMemcpyHostToDevice), "set dev int"); };
+        int p2 = 0;
+        while (p2 < 11000) {   // prompt, staged
+            const int n = std::min(kMaxN, 11000 - p2);
+            new_inputs(n);
+            ok(attn_run(s, w, ref2, side[0].sc, in.q, in.k, in.v, in.ix, n, p2, side[0].out, cs, err), err, "attn_run ref (pass 2)");
+            ok(attn_run(s, w, ssd2, side[1].sc, in.q, in.k, in.v, in.ix, n, p2, side[1].out, cs, err), err, "attn_run ssd (pass 2)");
+            compare(n, "attn_run (pass 2 prompt)");
+            p2 += n;
+        }
+        auto decode = [&](int steps) {
+            for (int t = 0; t < steps; ++t, ++p2) {
+                new_inputs(1);
+                commit(ssd2, p2, "commit (pass 2 decode)");
+                attn_decode_set_pos(s, side[0].dd, p2, cs);
+                attn_decode_set_pos(s, side[1].dd, p2, cs);
+                ok(attn_decode_dev(s, w, ref2, side[0].sc, side[0].dd, in.q, in.k, in.v, in.ix, side[0].out, cs, err), err, "attn_decode_dev ref (pass 2)");
+                ok(attn_decode_dev(s, w, ssd2, side[1].sc, side[1].dd, in.q, in.k, in.v, in.ix, side[1].out, cs, err), err, "attn_decode_dev ssd (pass 2)");
+                compare(1, "attn_decode_dev (pass 2)");
+            }
+        };
+        // attn_run with 2 .. rows (resolved, not staged), then rows + 1 (staged); plain and as verify windows
+        for (int round = 0; round < 2; ++round) {
+            const bool win = round == 1;
+            for (int n = 2; n <= rows + 1; ++n) {
+                const uint64_t staged0 = attn_kv_ssd_staged_calls();
+                new_inputs(n);
+                ok(attn_run(s, w, ref2, side[0].sc, in.q, in.k, in.v, in.ix, n, p2, side[0].out, cs, err, AttnOptions(), win ? &vb2[0] : nullptr), err, "attn_run ref (rows)");
+                ok(attn_run(s, w, ssd2, side[1].sc, in.q, in.k, in.v, in.ix, n, p2, side[1].out, cs, err, AttnOptions(), win ? &vb2[1] : nullptr), err, "attn_run ssd (rows)");
+                compare(n, win ? "attn_run (pass 2 window rows)" : "attn_run (pass 2 rows)");
+                const bool staged = attn_kv_ssd_staged_calls() != staged0;
+                if (staged != (n > rows)) { std::fprintf(stderr, "  pass 2: attn_run N=%d %s\n", n, staged ? "staged (expected the resolve)" : "resolved (expected staging)"); ++failures; }
+                int keep = n;
+                if (win) {
+                    keep = n - 1;
+                    ok(attn_rollback(s, w, ref2, side[0].sc, vb2[0], keep, cs, err), err, "attn_rollback ref (pass 2)");
+                    ok(attn_rollback(s, w, ssd2, side[1].sc, vb2[1], keep, cs, err), err, "attn_rollback ssd (pass 2)");
+                }
+                p2 += keep;
+                decode(3);
+            }
+        }
+        // graph-form windows (run eagerly): attn_window_dev + commit, 1 .. rows tokens, part kept
+        for (int n = 1; n <= rows; ++n) {
+            new_inputs(n);
+            commit(ssd2, p2, "commit (pass 2 window)");
+            attn_win_set_pos(s, wd[0], p2, n, cs);
+            attn_win_set_pos(s, wd[1], p2, n, cs);
+            ok(attn_window_dev(s, w, ref2, side[0].sc, wd[0], vb2[0], n, in.q, in.k, in.v, in.ix, side[0].out, cs, err), err, "attn_window_dev ref");
+            ok(attn_window_dev(s, w, ssd2, side[1].sc, wd[1], vb2[1], n, in.q, in.k, in.v, in.ix, side[1].out, cs, err), err, "attn_window_dev ssd");
+            compare(n, "attn_window_dev");
+            const int keep = std::max(1, n - 1);
+            set_dev(d_keep, keep);
+            ok(attn_window_commit_dev(s, w, ref2, wd[0], vb2[0], n, d_keep, cs, err), err, "attn_window_commit_dev ref");
+            ok(attn_window_commit_dev(s, w, ssd2, wd[1], vb2[1], n, d_keep, cs, err), err, "attn_window_commit_dev ssd");
+            p2 += keep;
+            decode(3);
+        }
+        // tree windows (a linear chain), 2 .. rows nodes, part kept
+        for (int n = 2; n <= rows; ++n) {
+            new_inputs(n);
+            commit(ssd2, p2, "commit (pass 2 tree)");
+            set_dev(d_pos0, p2);
+            attn_win_set_tree_dev(s, wd[0], d_pos0, d_depth, n, cs);
+            attn_win_set_tree_dev(s, wd[1], d_pos0, d_depth, n, cs);
+            ok(attn_window_tree_dev(s, w, ref2, side[0].sc, wd[0], vb2[0], n, d_anc, in.q, in.k, in.v, in.ix, side[0].out, cs, err), err, "attn_window_tree_dev ref");
+            ok(attn_window_tree_dev(s, w, ssd2, side[1].sc, wd[1], vb2[1], n, d_anc, in.q, in.k, in.v, in.ix, side[1].out, cs, err), err, "attn_window_tree_dev ssd");
+            compare(n, "attn_window_tree_dev");
+            const int keep = n - 1;
+            set_dev(d_keep, keep);
+            ok(attn_window_commit_tree_dev(s, w, ref2, side[0].sc, wd[0], vb2[0], n, d_slots, d_keep, cs, err), err, "attn_window_commit_tree_dev ref");
+            ok(attn_window_commit_tree_dev(s, w, ssd2, side[1].sc, wd[1], vb2[1], n, d_slots, d_keep, cs, err), err, "attn_window_commit_tree_dev ssd");
+            p2 += keep;
+            decode(3);
+        }
+        std::printf("  pass 2: rows 2..%d resolved and %d staged, windows 1..%d, tree windows 2..%d; context %d\n", rows, rows + 1, rows, rows, p2);
+        attn_state_free(ssd2);
+    }
+
     const K::KvSsdCounters c = K::kv_ssd_global_counters();
     std::printf("  tier: vram_hits=%llu ring_hits=%llu ram_l2_hits=%llu ssd_misses=%llu ssd_read_mib=%.2f ssd_write_mib=%.2f io_errors=%llu\n",
                 (unsigned long long) c.vram_hits, (unsigned long long) c.ring_hits, (unsigned long long) c.ram_l2_hits,
                 (unsigned long long) c.ssd_misses, c.ssd_read_bytes / 1048576.0, c.ssd_write_bytes / 1048576.0, (unsigned long long) c.io_errors);
     std::printf("  compared %lld output values in %lld calls: %lld divergent\n", compared, calls, diverged);
-    int failures = 0;
     if (diverged != 0) ++failures;
     if (c.ssd_misses == 0 || c.ram_l2_hits == 0 || c.ring_hits == 0) {
         std::fprintf(stderr, "  the run did not exercise every tier (ring, RAM L2, SSD)\n");

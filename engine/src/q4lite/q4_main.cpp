@@ -672,6 +672,9 @@ int main(int argc, char** argv) {
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
+    if (o.kv_ssd)   // allocated by eng.init, before the experts are planned below: the expert planner's free VRAM already leaves the staging pool out
+        std::printf("q4lite: --kv-ssd window %d cells per layer, prompt staging pool %.1f MiB of VRAM, %.1f MiB of pinned RAM (L2 + write-rings)\n", o.kv_resident,
+                    attn_kv_ssd_vram_bytes() / 1048576.0, attn_kv_ssd_host_bytes() / 1048576.0);
     ElasticExperts el_experts;
     if (el_mode == 1) {
         const uint64_t freeb = q4_free_device_bytes(o.device);
@@ -734,7 +737,7 @@ int main(int argc, char** argv) {
     if (!o.ple.empty() && o.ple_io != "direct") {
         const uint64_t phys = strata::platform::total_physical_memory();
         const uint64_t cap = o.ram_budget_mib > 0 ? static_cast<uint64_t>(o.ram_budget_mib) << 20 : auto_ram_budget(phys);
-        const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
+        const uint64_t pinned = (el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes) + (o.kv_ssd ? attn_kv_ssd_host_bytes() : 0);   // --kv-ssd: its L2 and rings are pinned too
         const uint64_t room = cap > pinned ? cap - pinned : 0;
         const uint64_t need = ple.table_bytes();
         const bool halo_mmap_ple = halo != 0 && o.ple_io == "auto" &&
