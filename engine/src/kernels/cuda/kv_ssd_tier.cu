@@ -1274,6 +1274,22 @@ bool kv_ssd_flush_committed(KvSsdTier* t, int64_t committed_blocks, std::string&
         return false;
     }
     if (committed_blocks <= t->flushed_block) return true;
+    // Backpressure (spec 4.5): the ring holds kKvSsdWriteRingBlocks blocks, so a span this wide means a block in
+    // [flushed_block, committed_blocks) was already overwritten by a later one.  Its bytes are gone, and copying what is
+    // there now would serve another block's K/V as valid - fail loudly instead.
+    if (committed_blocks - t->flushed_block > (int64_t) (kKvSsdWriteRingBlocks - 256)) {
+        err = "kv_ssd_flush_committed: " + std::to_string((long long) (committed_blocks - t->flushed_block)) +
+              " blocks to flush exceed the write-ring (" + std::to_string((long long) kKvSsdWriteRingBlocks) +
+              "); commit more often or raise the resident window";
+        return false;
+    }
+    // The ring below is copied from pinned HOST memory, which the kernels that wrote it did on some stream.  Sync here
+    // rather than in each caller: a caller that forgets would copy bytes the GPU has not written yet and serve them as
+    // valid K/V (a wrong answer that changes run to run, never an error).
+    {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) { err = std::string("kv_ssd_flush_committed: sync: ") + cudaGetErrorString(se); return false; }
+    }
 
     KvSsdGlobalState& g = global_state();
     {
@@ -1307,6 +1323,10 @@ bool kv_ssd_read_blocks(KvSsdTier* t, int64_t b0, int64_t b1, void* dst_codes, s
     }
     if (b1 == b0) return true;
     if (!dst_codes) { err = "kv_ssd_read_blocks: null dst_codes"; return false; }
+    {   // blocks at or past flushed_block are copied from the host write-ring: their kernels must have finished
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) { err = std::string("kv_ssd_read_blocks: sync: ") + cudaGetErrorString(se); return false; }
+    }
 
     KvSsdGlobalState& g = global_state();
     uint8_t* dst = static_cast<uint8_t*>(dst_codes);

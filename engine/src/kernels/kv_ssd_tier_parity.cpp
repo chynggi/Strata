@@ -259,6 +259,106 @@ int main() {
             return 1;
         }
 
+        // The write-ring holds kKvSsdWriteRingBlocks blocks: a span that wide would copy slots a later block already
+        // overwrote, so the flush must refuse it instead of serving another block's K/V.  The refusal must also leave the
+        // watermark alone, or the blocks still in the ring would be lost.  Its own tier: this test moves thousands of blocks.
+        {
+            k::KvHostPools hr_r{};
+            const int64_t guard_blocks = (int64_t) k::kKvSsdWriteRingBlocks + 512;   // room for a status entry per block
+            total_unique_blocks += (uint64_t) ((int64_t) k::kKvSsdWriteRingBlocks - 300);   // its flush writes these blocks once
+            k::KvSsdTier* tr = k::kv_ssd_tier_create(guard_blocks, n_slots, s, hr_r, err);
+            if (!tr) {
+                std::fprintf(stderr, "  write-ring guard kv_ssd_tier_create failed: %s\n", err.c_str());
+                return 1;
+            }
+            std::string berr;   // the refusal test writes nothing: a span below the limit is accepted without spilling
+            if (k::kv_ssd_flush_committed(tr, (int64_t) k::kKvSsdWriteRingBlocks - 255, berr)) {
+                std::fprintf(stderr, "  flush beyond the write-ring was accepted\n");
+                ++failures;
+            } else if (berr.find("write-ring") == std::string::npos) {
+                std::fprintf(stderr, "  flush beyond the write-ring failed for another reason: %s\n", berr.c_str());
+                ++failures;
+            } else {
+                std::printf("  flush beyond the write-ring refused: %s\n", berr.c_str());
+            }
+            std::string aerr;   // still below the limit, so the tier keeps flushing after a refusal
+            if (!k::kv_ssd_flush_committed(tr, (int64_t) k::kKvSsdWriteRingBlocks - 300, aerr)) {
+                std::fprintf(stderr, "  the refused flush left the tier unusable: %s\n", aerr.c_str());
+                ++failures;
+            }
+            k::kv_ssd_tier_destroy(tr);
+        }
+
+        // The ring is copied from host memory, so a flush must wait for the kernels that wrote it even when they ran on
+        // another stream and the caller did not sync.  This runs on its own tier so the replays below see their own state.
+        {
+            k::KvHostPools hr_x{};
+            k::KvSsdTier* tx = k::kv_ssd_tier_create(n_blocks, n_slots, s, hr_x, err);
+            if (!tx) {
+                std::fprintf(stderr, "  cross-stream kv_ssd_tier_create failed: %s\n", err.c_str());
+                return 1;
+            }
+            cudaStream_t other = nullptr;
+            ck(cudaStreamCreateWithFlags(&other, cudaStreamNonBlocking), "other_stream");
+            float* kc_o = dalloc<float>((size_t) (H * D));
+            float* vc_o = dalloc<float>((size_t) (H * D));
+            int32_t* st_o = dalloc<int32_t>((size_t) k::kStepCount);
+            std::vector<float> hko((size_t) (H * D), 9.f), hvo((size_t) (H * D), -9.f);
+            std::vector<int32_t> hsto((size_t) k::kStepCount, 0);
+            const int64_t b = 8;
+            hsto[0] = 4; hsto[1] = (int32_t) (b * 4); hsto[2] = (int32_t) ((b + 1) * 4); hsto[3] = 4;
+            k::KvStreamMap mx{};   // its own map: the append only needs the page table to reach the ring slot, and the replays
+                                   // below must find `m` exactly as this test left it
+            int32_t* mx_pt = dalloc<int32_t>((size_t) n_blocks);
+            int32_t* mx_sb = dalloc<int32_t>((size_t) n_slots);
+            mx.page_table = mx_pt;
+            mx.n_blocks = n_blocks;
+            mx.n_slots = n_slots;
+            ck(cudaMemsetAsync(mx_pt, 0xFF, (size_t) n_blocks * 4, stream), "mx_pt");
+            ck(cudaMemsetAsync(mx_sb, 0xFF, (size_t) n_slots * 4, stream), "mx_sb");
+            ck(cudaStreamSynchronize(stream), "mx setup");
+            // The append runs on `other` behind a long queue.  A flush that copies the ring without waiting for `other`
+            // would keep the bytes block `b` held before this append; the two paths are compared below.
+            void* delay = nullptr;
+            ck(cudaMalloc(&delay, 64u << 20), "delay alloc");
+            for (int i = 0; i < 200; ++i) ck(cudaMemsetAsync(delay, i & 0xFF, 64u << 20, other), "delay memset");
+            ck(cudaMemcpyAsync(kc_o, hko.data(), (size_t) (H * D) * 4, cudaMemcpyHostToDevice, other), "kc_o");
+            ck(cudaMemcpyAsync(vc_o, hvo.data(), (size_t) (H * D) * 4, cudaMemcpyHostToDevice, other), "vc_o");
+            ck(cudaMemcpyAsync(st_o, hsto.data(), (size_t) k::kStepCount * 4, cudaMemcpyHostToDevice, other), "st_o");
+            k::kv_append_q8_steps(slots.k_q, slots.v_q, slots.k_scale, slots.v_scale, mx.page_table, st_o, 4, kc_o, vc_o,
+                                  (int) (H * D), 1, s, other, &hr_x);
+            std::string serr;
+            std::vector<uint8_t> fresh((size_t) block_code_bytes);
+            const bool flushed = k::kv_ssd_flush_committed(tx, b + 1, serr) &&
+                                 k::kv_ssd_read_blocks(tx, b, b + 1, fresh.data(), serr);
+            ck(cudaStreamSynchronize(other), "other sync");
+            ck(cudaFree(delay), "delay free");
+            if (!flushed) {
+                std::fprintf(stderr, "  cross-stream flush failed: %s\n", serr.c_str());
+                ++failures;
+            } else {
+                std::vector<uint8_t> slot((size_t) block_code_bytes);   // the slot is final now: a flush that ran early holds older bytes
+                std::memcpy(slot.data(), hr_x.k_q + (size_t) ((b & (int64_t) k::kKvSsdWriteRingMask) * half_code_bytes),
+                            (size_t) half_code_bytes);
+                std::memcpy(slot.data() + half_code_bytes,
+                            hr_x.v_q + (size_t) ((b & (int64_t) k::kKvSsdWriteRingMask) * half_code_bytes),
+                            (size_t) half_code_bytes);
+                if (std::memcmp(fresh.data(), slot.data(), slot.size()) != 0) {
+                    std::fprintf(stderr, "  a flush read the write-ring before its kernels finished (stale K/V)\n");
+                    ++failures;
+                } else {
+                    std::printf("  cross-stream flush read the finished write-ring\n");
+                }
+            }
+            ck(cudaFree(kc_o), "free kc_o");
+            ck(cudaFree(vc_o), "free vc_o");
+            ck(cudaFree(st_o), "free st_o");
+            ck(cudaStreamDestroy(other), "destroy other");
+            k::kv_ssd_tier_destroy(tx);
+            ck(cudaFree(mx_pt), "free mx_pt");
+            ck(cudaFree(mx_sb), "free mx_sb");
+        }
+
         // Allocate decode buffers
         int32_t* ids = dalloc<int32_t>((size_t) cap);
         int32_t* steps = dalloc<int32_t>(k::kStepCount);

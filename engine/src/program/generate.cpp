@@ -17246,7 +17246,10 @@ int main(int argc, char** argv) {
             }
 #endif
             std::string kv_ssd_info_s;
-            if (o.kv_ssd) {
+            // (kv_ssd=1 only when a tier exists: a context that fits the resident window keeps every KV block in VRAM, and saying otherwise
+            // misreports the mode to the server, the About tab and anyone reading memory figures)
+            const bool kv_ssd_live = o.kv_ssd && g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].ssd_tier != nullptr;
+            if (kv_ssd_live) {
                 char kbuf[96];
                 std::snprintf(kbuf, sizeof kbuf, " kv_ssd=1 kv_ram_mib=%lld", (long long) o.kv_ram_mib);
                 kv_ssd_info_s = kbuf;
@@ -17303,7 +17306,7 @@ int main(int argc, char** argv) {
                 M.engine("expert_cache_request", o.expert_cache < 0 ? "auto" : std::to_string(o.expert_cache));
                 M.budget("max_context", (int64_t) o.max_context);
                 M.budget("kv_resident_cells", (int64_t) o.kv_resident);
-                if (o.kv_ssd) {
+                if (kv_ssd_live) {
                     M.engine("kv_ssd", "1");
                     M.budget("kv_ram_mib", (int64_t) o.kv_ram_mib);
                     M.budget("kv_ssd_host_bytes", (int64_t) (strata::kernels::kv_ssd_global_ram_bytes() + strata::core::qsa_kv_host_bytes()));
