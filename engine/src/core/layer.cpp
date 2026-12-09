@@ -9,6 +9,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -585,6 +586,9 @@ namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
+bool g_kv_ssd = false;
+uint64_t g_kv_ssd_ram_mib = 2048;
+std::string g_kv_ssd_dir;
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
 // cudaHostAlloc(Mapped) may pin at about 1 GiB in all, while cudaHostRegister of ordinary memory is not capped there:
@@ -796,6 +800,14 @@ int64_t qsa_kv_resident_min() {
     return v;
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+void qsa_set_kv_ssd(bool enabled, uint64_t ram_mib, const std::string& dir) {
+    g_kv_ssd = enabled;
+    g_kv_ssd_ram_mib = ram_mib == 0 ? 2048 : (ram_mib < 64 ? 64 : ram_mib);
+    g_kv_ssd_dir = dir;
+}
+bool qsa_kv_ssd() { return g_kv_ssd; }
+uint64_t qsa_kv_ssd_ram_mib() { return g_kv_ssd_ram_mib; }
+std::string qsa_kv_ssd_dir() { return g_kv_ssd_dir; }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
@@ -922,52 +934,78 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
-    if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
-            cudaSuccess) {
-        return 0;   // the caller sees a zero byte count; a half-built state is worse than none
-    }
-    st.host_step[strata::kernels::kStepCount] = 0;
-    // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
     st.host_cpu_base = nullptr;
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
+    st.ssd_tier = nullptr;
+    if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
+                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
+            cudaSuccess) {
+        qsa_state_free(st);
+        return 0;   // the caller sees a zero byte count; a half-built state is worse than none
+    }
+    st.host_step[strata::kernels::kStepCount] = 0;
+    // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     if (p.mode != 0) {
-        const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
-        uint8_t* h = nullptr;
-        uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-            // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
-            if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
-                                 "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
-                                 "or run without --kv-resident\n", (double) bytes / 1073741824.0,
-                                 (double) g_kv_host_bytes / 1073741824.0);
-            return 0;
-        }
-        g_kv_host_bytes += bytes;
-        st.host_cpu_base = h;
-        st.host_device_base = d;
-        st.host_allocation_bytes = (size_t) bytes;
-        Cursor hc{d};
-        if (st.kv_hybrid) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
-        } else if (st.kv_q4) {
-            st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
-        } else if (st.kv_int8) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
-            st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+        if (p.mode == 1 && g_kv_ssd) {
+            if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid || strata::kernels::kv_fp8_enabled()) {
+                std::fprintf(stderr, "strata: --kv-ssd requires INT8 KV cache (not FP16, FP8, Q4_0, or K8V4)\n");
+                qsa_state_free(st);
+                return 0;
+            }
+            std::string ssd_err;
+            if (!strata::kernels::kv_ssd_global_init({g_kv_ssd_ram_mib, g_kv_ssd_dir}, ssd_err)) {
+                std::fprintf(stderr, "strata: --kv-ssd init failed: %s\n", ssd_err.c_str());
+                qsa_state_free(st);
+                return 0;
+            }
+            st.ssd_tier = strata::kernels::kv_ssd_tier_create(pages, p.slots, s, st.host, ssd_err);
+            if (st.ssd_tier == nullptr) {
+                std::fprintf(stderr, "strata: --kv-ssd tier create failed: %s\n", ssd_err.c_str());
+                qsa_state_free(st);
+                return 0;
+            }
+            const uint64_t tier_bytes = strata::kernels::kv_ssd_tier_host_bytes(st.ssd_tier);
+            g_kv_host_bytes += tier_bytes;
+            st.host_allocation_bytes = (size_t) tier_bytes;
         } else {
-            st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
-            st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+            const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
+            const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+            uint8_t* h = nullptr;
+            uint8_t* d = nullptr;
+            if ((h = kv_host_alloc(bytes)) == nullptr ||
+                cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+                // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
+                if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+                                     "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
+                                     "or run without --kv-resident\n", (double) bytes / 1073741824.0,
+                                     (double) g_kv_host_bytes / 1073741824.0);
+                qsa_state_free(st);
+                return 0;
+            }
+            g_kv_host_bytes += bytes;
+            st.host_cpu_base = h;
+            st.host_device_base = d;
+            st.host_allocation_bytes = (size_t) bytes;
+            Cursor hc{d};
+            if (st.kv_hybrid) {
+                st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
+                st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+                st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            } else if (st.kv_q4) {
+                st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
+                st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+            } else if (st.kv_int8) {
+                st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
+                st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
+                st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+                st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
+            } else {
+                st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
+                st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+            }
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
@@ -992,11 +1030,51 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
         strata::kernels::kv_stream_reset(st.map, nullptr);
+        if (st.ssd_tier != nullptr) strata::kernels::kv_ssd_tier_reset(st.ssd_tier, nullptr);
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
     cudaDeviceSynchronize();
     return c.used;
+}
+
+void qsa_state_free(QsaState& st) {
+    if (st.ssd_tier != nullptr) {
+        const uint64_t tier_bytes = strata::kernels::kv_ssd_tier_host_bytes(st.ssd_tier);
+        g_kv_host_bytes = g_kv_host_bytes >= tier_bytes ? g_kv_host_bytes - tier_bytes : 0;
+        strata::kernels::kv_ssd_tier_destroy(st.ssd_tier);
+        st.ssd_tier = nullptr;
+        st.host = strata::kernels::KvHostPools{};
+        st.host_allocation_bytes = 0;
+    } else if (st.host_cpu_base != nullptr) {
+        const uint64_t alloc_bytes = (uint64_t) st.host_allocation_bytes;
+        g_kv_host_bytes = g_kv_host_bytes >= alloc_bytes ? g_kv_host_bytes - alloc_bytes : 0;
+#ifdef _WIN32
+        (void) cudaFreeHost(st.host_cpu_base);
+#else
+        if (cudaFreeHost(st.host_cpu_base) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaHostUnregister(st.host_cpu_base);
+            if (alloc_bytes > 0) munmap(st.host_cpu_base, (size_t) alloc_bytes);
+        }
+#endif
+        st.host_cpu_base = nullptr;
+        st.host_device_base = nullptr;
+        st.host_allocation_bytes = 0;
+        st.host = strata::kernels::KvHostPools{};
+    }
+    if (st.owns_rope) {
+        strata::kernels::rope_table_release(st.cos_tab);
+        st.owns_rope = false;
+    }
+    if (st.host_step != nullptr) {
+        (void) cudaFreeHost(st.host_step);
+        st.host_step = nullptr;
+    }
+    if (st.host_pos != nullptr) {
+        (void) cudaFreeHost(st.host_pos);
+        st.host_pos = nullptr;
+    }
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
@@ -1024,7 +1102,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
     // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    if (st.kv_mode == 1) {
+        strata::kernels::kv_stream_reset(st.map, stream);
+        if (st.ssd_tier != nullptr) strata::kernels::kv_ssd_tier_reset(st.ssd_tier, stream);
+    }
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
@@ -1043,8 +1124,12 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
     if (st.kv_mode != 1) return;
-    strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
-                                       qsa_shapes(g), stream);
+    if (st.ssd_tier != nullptr)
+        strata::kernels::kv_ssd_resolve(st.ssd_tier, st.map, qsa_attn_pools(st), ids, steps, n_q, cap,
+                                        qsa_shapes(g), stream);
+    else
+        strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
+                                           qsa_shapes(g), stream);
 }
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {    const QsaShapes s = qsa_shapes(g);    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);    uint64_t n = 0;    n += (uint64_t) q8k_bytes(g.n_embd);    n += (uint64_t) (g.n_embd / 32) * 34;

@@ -36,6 +36,7 @@
 #include "strata/core/weights.hpp"
 
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
@@ -248,6 +249,7 @@ struct QsaState {
     uint8_t* host_device_base = nullptr;
     size_t host_allocation_bytes = 0;
     strata::kernels::KvStreamMap map;
+    strata::kernels::KvSsdTier* ssd_tier = nullptr;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
@@ -315,6 +317,12 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// 3-tier KV cache (`--kv-ssd`): VRAM + Shared RAM L2 (`ram_mib`) + NVMe SSD (`dir`).
+/// Requires INT8 KV (`qsa_kv_int8()`) and `--kv-resident`. Off by default.
+void qsa_set_kv_ssd(bool enabled, uint64_t ram_mib, const std::string& dir);
+bool qsa_kv_ssd();
+uint64_t qsa_kv_ssd_ram_mib();
+std::string qsa_kv_ssd_dir();
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);
@@ -334,6 +342,8 @@ inline int qsa_kv_format(const QsaState& st) {
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+/// Releases host-pinned buffers, KV SSD tier resources, and owned RoPE registration for a QsaState.
+void qsa_state_free(QsaState& st);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
