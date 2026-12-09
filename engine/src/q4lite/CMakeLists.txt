@@ -66,6 +66,7 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/artifact/dequant.cpp
   ${engine_root}/src/quant/sk_codecs.cpp
   ${engine_root}/src/platform/direct_file.cpp
+  ${engine_root}/src/platform/kv_ssd_store.cpp
   ${engine_root}/src/platform/memory.cpp
   ${engine_root}/src/kernels/ngram.cpp
   ${engine_root}/src/ngram/ple_reader.cpp
