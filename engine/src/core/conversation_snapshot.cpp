@@ -552,7 +552,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
-    image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
+    image.dev_tag = (st.ssd_tier == nullptr && park_async().slot != nullptr) ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
     std::vector<HostCopySpan> host_spans;
     size_t start_part = 0;
@@ -590,7 +590,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             ParkAsync& a = park_async();
             if (a.slot != nullptr) {
                 VramKvSlot& s = *a.slot;
-                const bool fits = src[i] != nullptr && sizes[i] > 0 && s.used + sizes[i] <= s.cap &&
+                const bool fits = st.ssd_tier == nullptr && src[i] != nullptr && sizes[i] > 0 && s.used + sizes[i] <= s.cap &&
                                   (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
                 if (fits) {
                     const size_t at0 = s.used;
@@ -883,7 +883,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);
+    const VramKvSlot* slot = st.ssd_tier == nullptr ? vram_kv_find(image.dev_tag) : nullptr;
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
@@ -928,7 +928,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
+    const VramKvSlot* slot = st.ssd_tier == nullptr ? vram_kv_find(image.dev_tag) : nullptr;   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
     if (slot == nullptr) conversation_park_join();
     if (upto < 0 || upto > captured) {
         error = "conversation snapshot: prefix beyond the captured K/V";
