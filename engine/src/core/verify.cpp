@@ -93,6 +93,7 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -708,6 +709,40 @@ const int64_t g_test_drop = [] {
     const char* e = std::getenv("STRATA_TEST_HANDOFF_DROP");
     return e != nullptr ? (int64_t) std::atoll(e) : (int64_t) 0;
 }();
+
+bool has_ssd_tiers(const ModelGeometry& g, int64_t lb, int64_t le, const SessionState& ss) {
+    if (!ss.qsa_states) return false;
+    int64_t qi = 0;
+    for (int64_t l = 0; l < le; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        if (l >= lb && ss.qsa_states[qi].ssd_tier != nullptr)
+            return true;
+        ++qi;
+    }
+    return false;
+}
+
+bool flush_ssd_tiers(const ModelGeometry& g, int64_t lb, int64_t le, SessionState& ss, int64_t committed_pos,
+                     std::string& err) {
+    if (!ss.qsa_states) return true;
+    const int64_t page_size = shapes_of(g).page_size;
+    if (page_size <= 0 || committed_pos <= 0) return true;
+    const int64_t committed_blocks = committed_pos / page_size;
+    if (committed_blocks <= 0) return true;
+    int64_t qi = 0;
+    for (int64_t l = 0; l < le; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        if (l >= lb) {
+            QsaState& st = ss.qsa_states[qi];
+            if (st.ssd_tier != nullptr) {
+                if (!strata::kernels::kv_ssd_flush_committed(st.ssd_tier, committed_blocks, err))
+                    return false;
+            }
+        }
+        ++qi;
+    }
+    return true;
+}
 }  // namespace
 
 bool Verifier::release_gpu_waits(int timeout_ms) {
@@ -2745,7 +2780,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             // exceeds this slot's resident capacity (or n_slots < 1024), fall back to the default loop.
                             const int64_t min_slots = std::max<int64_t>((int64_t) ntok * max_pages_per_q, 1024);
                             if (rg.ng >= strata::kernels::kKvResolveMaxGroups ||
-                                sx.n_slots < min_slots || !sx.map.page_table || !sx.map.ctl) {
+                                sx.n_slots < min_slots || !sx.map.page_table || !sx.map.ctl ||
+                                (rg.ng > 0 && (rg.ssd[0] != nullptr) != (sx.ssd_tier != nullptr))) {
                                 stream_opt_ok = false;
                                 break;
                             }
@@ -2759,6 +2795,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             rg.map[rg.ng] = sx.map;
                             rg.slots[rg.ng] = qsa_attn_pools(sx);
                             rg.host[rg.ng] = sx.host;
+                            rg.ssd[rg.ng] = sx.ssd_tier;
                             rg.fmt[rg.ng] = qsa_kv_format(sx);
                             rg.first[rg.ng] = first - tb;
                             rg.ntok[rg.ng] = ntok;
@@ -3065,9 +3102,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return false;
                     }
                     stamp(l, 11, grp);
-                    if (rg.ng > 0)
-                        strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
-                                                                  step_ + tb * kStepCount, cap_, s, cs);
+                    if (rg.ng > 0) {
+                        if (rg.ssd[0] != nullptr)
+                            strata::kernels::kv_ssd_resolve_groups(rg, sel_ + (size_t) tb * cap_,
+                                                                   step_ + tb * kStepCount, cap_, s, cs);
+                        else
+                            strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
+                                                                      step_ + tb * kStepCount, cap_, s, cs);
+                    }
                     stamp(l, 12, grp);
                     if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
@@ -5855,7 +5897,8 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
     }
     // If non-linear path compacted tap_dev_, sync before DFlash2's separate stream reads tap_dev_.
     const bool non_linear_taps = (tap_dev_ != nullptr && !tap_layers_.empty() && path[n_keep - 1] != n_keep - 1);
-    if (!g_commit_async || next_ != nullptr || non_linear_taps) {
+    const bool ssd_tiers_on = has_ssd_tiers(*g_, lb_, le_, *ss_);
+    if (!g_commit_async || next_ != nullptr || non_linear_taps || ssd_tiers_on) {
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (se != cudaSuccess) {
             err = std::string("verify: tree commit: ") + cudaGetErrorString(se);
@@ -5870,6 +5913,7 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
         (void) cudaStreamQuery(cs_);
         commit_pending_ = true;
     }
+    if (ssd_tiers_on && !flush_ssd_tiers(*g_, lb_, le_, *ss_, last_pos0_ + n_keep, err)) return false;
     if (ple_stage()) {
         for (int k = 0; k < n_keep; ++k) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
@@ -5954,6 +5998,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
             last_tokens_, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
     }
 #endif
+    if (!flush_ssd_tiers(*g_, lb_, le_, *ss_, last_pos0_ + n_keep, err)) return false;
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
 }
@@ -6450,6 +6495,13 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
                 sx.ple_prev[1] = tokens[u];
             }
         }
+    for (int t = 0; t < S;) {
+        const int first = t;
+        while (t < S && rows[t] == rows[first]) ++t;
+        const int slot = rows[first];
+        const int n = keep[slot];
+        if (!flush_ssd_tiers(*g_, lb_, le_, *slots_[(size_t) slot], pos[first + n - 1] + 1, err)) return false;
+    }
     return true;
 }
 
@@ -7015,6 +7067,13 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
                 sx.ple_prev[1] = last_tokens_[u];
             }
         }
+    for (int t = 0; t < S;) {
+        const int first = t;
+        while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+        const int slot = last_rows_[first];
+        const int n = keep[slot];
+        if (!flush_ssd_tiers(*g_, lb_, le_, *slots_[(size_t) slot], last_pos_b_[first + n - 1] + 1, err)) return false;
+    }
     batch_commit_pending_ = true;
     batch_commit_need_sync_ = need_sync;
     return next_ == nullptr || next_->commit_slot_prefixes_async(keep, err);
@@ -7754,6 +7813,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if (!flush_ssd_tiers(*g_, lb_, le_, *ss_, last_pos0_ + n_keep, err)) return false;
     ms_commit += ms_since(t0);
     return true;
 }

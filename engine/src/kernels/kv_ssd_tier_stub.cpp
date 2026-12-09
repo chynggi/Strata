@@ -67,7 +67,7 @@ bool kv_ssd_stage_from_tier(KvSsdTier*, const QsaAttnPools&, int64_t,
 }
 
 bool kv_ssd_unstage_to_tier(KvSsdTier*, const QsaAttnPools&, int64_t, int64_t,
-                            const QsaShapes&, void*, std::string& err) {
+                            const QsaShapes&, void*, std::string& err, bool) {
     err = kCudaOnlyMsg;
     return false;
 }

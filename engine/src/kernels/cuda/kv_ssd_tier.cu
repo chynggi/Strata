@@ -1457,7 +1457,7 @@ bool kv_ssd_stage_from_tier(KvSsdTier* t, const QsaAttnPools& stage, int64_t n_b
 }
 
 bool kv_ssd_unstage_to_tier(KvSsdTier* t, const QsaAttnPools& stage, int64_t b0, int64_t b1,
-                            const QsaShapes&, void* stream, std::string& err) {
+                            const QsaShapes&, void* stream, std::string& err, bool tail_partial) {
     if (!t) { err = "kv_ssd_unstage_to_tier: null tier"; return false; }
     if (b1 <= b0) return true;
     if (b0 < 0 || b1 > t->n_blocks) { err = "kv_ssd_unstage_to_tier: block range out of bounds"; return false; }
@@ -1478,32 +1478,58 @@ bool kv_ssd_unstage_to_tier(KvSsdTier* t, const QsaAttnPools& stage, int64_t b0,
         return false;
     }
 
+    const int64_t complete_end = tail_partial ? (b1 - 1) : b1;
     constexpr int64_t kChunk = 256;
     const size_t blk_b = (size_t) t->block_code_bytes;
     const size_t half_b = (size_t) t->half_code_bytes;
-    std::vector<uint8_t> k_buf((size_t) kChunk * half_b);
-    std::vector<uint8_t> v_buf((size_t) kChunk * half_b);
-    std::vector<uint8_t> packed((size_t) kChunk * blk_b);
+    if (complete_end > b0) {
+        std::vector<uint8_t> k_buf((size_t) kChunk * half_b);
+        std::vector<uint8_t> v_buf((size_t) kChunk * half_b);
+        std::vector<uint8_t> packed((size_t) kChunk * blk_b);
 
-    for (int64_t cur = b0; cur < b1; cur += kChunk) {
-        const int64_t end = std::min<int64_t>(b1, cur + kChunk);
-        const int64_t cnt = end - cur;
-        ce = cudaMemcpyAsync(k_buf.data(), reinterpret_cast<const uint8_t*>(stage.k_q) + (size_t) cur * half_b,
-                             (size_t) cnt * half_b, cudaMemcpyDeviceToHost, cs);
-        if (ce == cudaSuccess) {
-            ce = cudaMemcpyAsync(v_buf.data(), reinterpret_cast<const uint8_t*>(stage.v_q) + (size_t) cur * half_b,
+        for (int64_t cur = b0; cur < complete_end; cur += kChunk) {
+            const int64_t end = std::min<int64_t>(complete_end, cur + kChunk);
+            const int64_t cnt = end - cur;
+            ce = cudaMemcpyAsync(k_buf.data(), reinterpret_cast<const uint8_t*>(stage.k_q) + (size_t) cur * half_b,
                                  (size_t) cnt * half_b, cudaMemcpyDeviceToHost, cs);
+            if (ce == cudaSuccess) {
+                ce = cudaMemcpyAsync(v_buf.data(), reinterpret_cast<const uint8_t*>(stage.v_q) + (size_t) cur * half_b,
+                                     (size_t) cnt * half_b, cudaMemcpyDeviceToHost, cs);
+            }
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(cs);
+            if (ce != cudaSuccess) {
+                err = std::string("kv_ssd_unstage_to_tier: code copy: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            for (int64_t i = 0; i < cnt; ++i) {
+                std::memcpy(packed.data() + (size_t) i * blk_b, k_buf.data() + (size_t) i * half_b, half_b);
+                std::memcpy(packed.data() + (size_t) i * blk_b + half_b, v_buf.data() + (size_t) i * half_b, half_b);
+            }
+            if (!kv_ssd_write_blocks(t, cur, end, packed.data(), err)) return false;
+        }
+    }
+
+    if (tail_partial) {
+        // Keep the partial tail block in the write-ring (and ring_base_block at complete_end)
+        // so subsequent decode appends into the same block combine cleanly with prefill cells.
+        if (complete_end == b0 && b0 > t->flushed_block) {
+            if (!kv_ssd_flush_committed(t, b0, err)) return false;
+        }
+        const int64_t tail_b = b1 - 1;
+        const int64_t r = tail_b & (int64_t) kKvSsdWriteRingMask;
+        ce = cudaMemcpyAsync(reinterpret_cast<uint8_t*>(t->ring_k_host) + (size_t) r * half_b,
+                             reinterpret_cast<const uint8_t*>(stage.k_q) + (size_t) tail_b * half_b,
+                             half_b, cudaMemcpyDeviceToHost, cs);
+        if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(reinterpret_cast<uint8_t*>(t->ring_v_host) + (size_t) r * half_b,
+                                 reinterpret_cast<const uint8_t*>(stage.v_q) + (size_t) tail_b * half_b,
+                                 half_b, cudaMemcpyDeviceToHost, cs);
         }
         if (ce == cudaSuccess) ce = cudaStreamSynchronize(cs);
         if (ce != cudaSuccess) {
-            err = std::string("kv_ssd_unstage_to_tier: code copy: ") + cudaGetErrorString(ce);
+            err = std::string("kv_ssd_unstage_to_tier: tail ring copy: ") + cudaGetErrorString(ce);
             return false;
         }
-        for (int64_t i = 0; i < cnt; ++i) {
-            std::memcpy(packed.data() + (size_t) i * blk_b, k_buf.data() + (size_t) i * half_b, half_b);
-            std::memcpy(packed.data() + (size_t) i * blk_b + half_b, v_buf.data() + (size_t) i * half_b, half_b);
-        }
-        if (!kv_ssd_write_blocks(t, cur, end, packed.data(), err)) return false;
     }
     return true;
 }

@@ -60,7 +60,8 @@ bool kv_ssd_flush_committed(KvSsdTier* t, int64_t committed_blocks, std::string&
 bool kv_ssd_stage_from_tier(KvSsdTier* t, const QsaAttnPools& stage, int64_t n_blocks,
                             const QsaShapes& s, void* stream, std::string& err);
 bool kv_ssd_unstage_to_tier(KvSsdTier* t, const QsaAttnPools& stage, int64_t b0, int64_t b1,
-                            const QsaShapes& s, void* stream, std::string& err);
+                            const QsaShapes& s, void* stream, std::string& err,
+                            bool tail_partial = false);
 
 /// Snapshot helpers (L2 + SSD transparent read/write).
 /// dst_codes / src_codes layout: contiguous per-block packed [K_block (half) | V_block (half)] of
