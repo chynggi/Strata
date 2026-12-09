@@ -383,13 +383,13 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             put("--kv", s.kv)
         cfg["args"] = args
         return cfg
-    kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
+    kv = s.kv or ("int8" if (s.context or 32768) > 8192 or s.kv_ssd else "fp16")
     if cfg.get("arch") == "hy4-flash":                         # the engine reads its format from STRATA_HY4_FLASH_KV
         if s.kv:
             from strata_control.hy4_flash import KV_FORMATS
             cfg.setdefault("env", {})["STRATA_HY4_FLASH_KV"] = KV_FORMATS.get(s.kv, s.kv)
             cfg["kv"] = s.kv
-    elif "--kv" in args or s.kv:
+    elif "--kv" in args or s.kv or s.kv_ssd:
         put("--kv", kv)
     if cfg.get("arch") == "hy4-flash":
         if s.vision == "off" and "--vision-shard" in args:
@@ -826,6 +826,29 @@ def _pairs(argv: list[str]) -> dict[str, str]:
     return out
 
 
+KV_SSD_ENGINES = ("strata", "strata-engine", "strata-q4-lite")      # the engines that take --kv-ssd (the executable's name, or its component name)
+
+
+def kv_ssd_flags(cfg: dict, s: S.LaunchSettings) -> dict[str, str]:
+    """The engine flags of --kv-ssd, only when it was asked for. A launch that cannot take it stops with one plain line: it needs --kv int8, and
+    only the `strata` and `strata-q4-lite` engines have it."""
+    if not s.kv_ssd:
+        return {}
+    exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower().removeprefix("component:").removesuffix(".exe")
+    if exe not in KV_SSD_ENGINES or str(cfg.get("arch") or "").lower() in ("hy4-flash", "hy4flash", "inkling2_loop", "ling32", "qwen35moe"):
+        raise LaunchError("--kv-ssd is not available for this model's engine.", "It works with the Qwen engines (strata, strata-q4-lite). Start without --kv-ssd.")
+    if s.kv and s.kv != "int8":
+        raise LaunchError(f"--kv-ssd works with --kv int8 only (you asked for {s.kv}).", "Use --kv int8, or start without --kv-ssd.")
+    if s.kv_ram_mib is not None and int(s.kv_ram_mib) < 64:
+        raise LaunchError(f"--kv-ram-mib must be at least 64 (you asked for {s.kv_ram_mib}).", "Use 64 or more, or leave it out for the default 2048.")
+    flags = {"--kv-ssd": "on"}
+    if s.kv_ram_mib:
+        flags["--kv-ram-mib"] = str(int(s.kv_ram_mib))
+    if s.kv_ssd_dir:
+        flags["--kv-ssd-dir"] = str(s.kv_ssd_dir)
+    return flags
+
+
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
                   prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
@@ -1002,6 +1025,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["args"] = cargs
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
+    extra = {**extra, **kv_ssd_flags(cfg, s)}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
     server_set = take_server_options(a_changes)              # a server setting (--set idle-unload=...) never rides to the engine
     arg_layers.layer(cfg, a_changes, prev, bool_flags)       # the one place that decides which value an option has

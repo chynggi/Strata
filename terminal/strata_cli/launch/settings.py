@@ -178,6 +178,9 @@ class LaunchSettings:
     gpu_roles: dict[str, str] | None = None    # {"1": "main", "0": "helper", "2": "off"}: a role for every card; None = the recommendation
     context: int | None = None
     kv: str | None = None                      # None = int8 above 8K, as setup
+    kv_ssd: bool = False                       # --kv-ssd (Qwen engines `strata`, `strata-q4-lite`; needs --kv int8): the conversation memory on the SSD, off unless asked
+    kv_ram_mib: int | None = None              # with kv_ssd: the RAM cache in MiB (None = the engine default, 2048)
+    kv_ssd_dir: str | None = None              # with kv_ssd: the folder for the files (None = the engine default, the temporary folder)
     vision: str | None = None                  # None = the default (on when the model can read pictures and the engine has the reader), off | on | gpu | cpu
     parallel: int | None = None                # None = fit to the card
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
@@ -742,6 +745,12 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:
             parts.append(f"--kv {s.kv}")
+        if s.kv_ssd:
+            parts.append("--kv-ssd")
+            if s.kv_ram_mib:
+                parts.append(f"--kv-ram-mib {s.kv_ram_mib}")
+            if s.kv_ssd_dir:
+                parts.append(f'--kv-ssd-dir "{s.kv_ssd_dir}"')
         if s.vision:
             parts.append(f"--vision {s.vision}")
         if s.parallel:

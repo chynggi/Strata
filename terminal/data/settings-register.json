@@ -82946,6 +82946,40 @@
    "where": {
     "terminal/setup.py": "ap.add_argument(\"--ple\""
    }
+  },
+  {
+   "name": "--kv-ssd",
+   "kind": "launcher-flag",
+   "family": "qwen",
+   "status": "opt-in",
+   "default": "",
+   "note": "keeps the conversation memory on the SSD, with a RAM cache between it and graphics memory; needs --kv int8; engines strata and strata-q4-lite only; slower than memory; off unless asked, and while off no engine flag is passed",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--kv-ssd\"",
+    "terminal/strata_cli/launch/runner.py": "def kv_ssd_flags"
+   }
+  },
+  {
+   "name": "--kv-ram-mib N",
+   "kind": "launcher-flag",
+   "family": "qwen",
+   "status": "opt-in",
+   "default": "2048 (the engine's)",
+   "note": "with --kv-ssd: the RAM cache in MiB (at least 64); passed to the engine only when set",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--kv-ram-mib\""
+   }
+  },
+  {
+   "name": "--kv-ssd-dir DIR",
+   "kind": "launcher-flag",
+   "family": "qwen",
+   "status": "opt-in",
+   "default": "the temporary folder (the engine's)",
+   "note": "with --kv-ssd: the folder for the SSD memory files; passed to the engine only when set",
+   "where": {
+    "terminal/strata_cli/launch/cmd.py": "\"--kv-ssd-dir\""
+   }
   }
  ]
 }

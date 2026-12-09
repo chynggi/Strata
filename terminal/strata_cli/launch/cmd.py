@@ -140,6 +140,10 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "where they are and stay usable, and the new folder gets the new downloads")
     g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4)")
+    g.add_argument("--kv-ssd", action="store_true",
+                   help="keep the conversation memory (--kv int8 only) on your SSD, so long chats are not limited by graphics memory or RAM. Slower than memory. Off unless you ask")
+    g.add_argument("--kv-ram-mib", type=int, metavar="N", help="with --kv-ssd: how much RAM (in MiB) the SSD memory may use as a cache (default 2048, at least 64)")
+    g.add_argument("--kv-ssd-dir", metavar="DIR", help="with --kv-ssd: the folder for the SSD memory files (default: your temporary folder)")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
                         "'on' picks the reader by your graphics memory: the CPU reader under 24 GB, the GPU reader from 24 GB (any make); "
@@ -376,6 +380,12 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.context = a.context
     if a.kv:
         s.kv = a.kv
+    if getattr(a, "kv_ssd", False):
+        if a.kv and a.kv != "int8":
+            raise ValueError(f"--kv-ssd works with --kv int8 only (you asked for {a.kv}). Use --kv int8, or leave --kv-ssd off.")
+        s.kv_ssd = True
+        s.kv_ram_mib = getattr(a, "kv_ram_mib", None)
+        s.kv_ssd_dir = getattr(a, "kv_ssd_dir", None)
     if a.vision:
         s.vision = a.vision
     if a.parallel:
