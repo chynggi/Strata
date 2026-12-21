@@ -191,14 +191,29 @@ the existing depth and floor settings with the values below.
 --set "dmtp5=$Dmtp" --set mtp-depth=5 --set mtp-floor=0.35 --effort high
 ```
 
-The native path keeps the safetensors MTP block and the full vocabulary head.
-It loads the four rank-64 LoRA adapters and slot positions from the companion
-pack. The first draft's probability gates the four extra slots. Each slot
-uses the same anchor. The target checks the proposed tokens and keeps the
-matching prefix. This path omits the NCX proxy head, the pack's duplicate
-compressed MTP block, tree rescoring and the learned confidence head.
+The native engine uses the safetensors MTP block, four rank-64 LoRA adapters
+and slot positions from the companion pack. The coding preset defaults to
+temperature zero. Text requests can also set a positive temperature. The
+target samples each valid row with the request's sampling options. It emits
+the first mismatch or a bonus token after a full match. Image requests skip
+drafting. The log reports proposed and accepted tokens and counts verification
+batches of widths one through six.
 
-The launcher sets temperature to zero for this option. A request with a
-positive temperature or an image skips drafting. The engine log reports
-accepted and proposed tokens and a histogram of verification widths from
-one to six. Width six means the target checked five drafts in that step.
+To enable the compressed draft head and LiteTree on one GPU with Q6all, add
+`--set "draft-vocab-file=$Vocab"`. The file holds 32,768 little-endian int32
+token IDs. This command extracts only that range from the pinned Ultra pack.
+
+```powershell
+$Vocab = Join-Path $PWD 'draft32k.i32'
+curl.exe -fL --range 5319081984-5319213055 --max-filesize 131072 -o $Vocab 'https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/d0bfcb0caf0f74feb6537c84bc82a1efff98fb36/NemoChonk-Nano-95B-A7B-Ultra.strata'
+if ($LASTEXITCODE -or (Get-FileHash $Vocab).Hash -ne '41A61BF186DD958C44846D52F994D09742D3B1BA0DD5BF19C299B4E231717A13') {
+    throw 'Invalid draft vocabulary'
+}
+```
+
+At startup the engine builds a two-bit approximation from the local Q6
+output weights. It scans 16,384 base tokens plus up to 384 prompt and 128
+reply tokens, then scores 64 candidates again with Q6. LiteTree reranks
+eight candidates in each extra slot. The confidence head and probability
+floor limit draft length. The verifier always uses the full vocabulary.
+The log shows how often LiteTree changed the winning token in `tree_changes`.

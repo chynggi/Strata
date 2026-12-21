@@ -35,8 +35,6 @@
 #include <thread>
 #include "nc_prefetch_sm86.cuh"
 
-namespace strata::nemochonk {
-
 #define NC_CUDA_CHECK(call)                                                     \
     do {                                                                        \
         cudaError_t _e = (call);                                                \
@@ -47,6 +45,8 @@ namespace strata::nemochonk {
         }                                                                       \
     } while (0)
 
+#include "nc_dmtp_head.cuh"
+namespace strata::nemochonk {
 
 // The max is already available from argmax. Return just the ID and probability
 // in the existing 33-entry-per-row argmax workspace.
@@ -296,6 +296,62 @@ struct DsaCache {
 // The native checkpoint already has the draft block. Only read the distilled
 // adapter tensors from the companion pack; leave its quantized copy of the block on disk.
 struct NativeDmtp5 {
+    draft::Head head;
+    const __nv_bfloat16* tree = nullptr;
+    std::vector<float> confidence;
+    float bias = 0;
+
+    template<class Device>
+    bool rescore(Device& gl, const uint16_t* table, float probability, int n,
+                 std::vector<int>& ids, float floor, NcStats& stats, std::string& err) {
+        draft::Top slots[4];
+        if (!head.shortlist(gl.d_final_h, n, slots, gl.stream, err)) return false;
+        constexpr int H = draft::H;
+        int rows = 1 + 8*n;
+        std::vector<uint16_t> embeddings(rows*H);
+        for (int i=0; i<rows; ++i) {
+            int id = i ? slots[(i-1)/8].ids[(i-1)%8] : ids.front();
+            std::memcpy(embeddings.data()+i*H, table+size_t(id)*H, H*2);
+        }
+        NC_CUDA_CHECK(cudaMemcpyAsync(head.embed, embeddings.data(), rows*H*2, cudaMemcpyHostToDevice, gl.stream));
+        nc_bf16_linear(gl.cublas, head.embed, tree, head.projected, rows, 256, H, gl.stream);
+        nc_bf16_linear(gl.cublas, gl.d_final_h, tree, head.projected+rows*256, n, 256, H, gl.stream);
+        std::vector<draft::B> proj((rows+n)*256), hidden(n*H);
+        NC_CUDA_CHECK(cudaMemcpyAsync(proj.data(), head.projected, proj.size()*2, cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(hidden.data(), gl.d_final_h, hidden.size()*2, cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+
+        // LiteTree conditions the next choice on the preceding winning embedding.
+        int prev = 0;
+        float cumulative = std::max(probability, .5f);
+        for (int s=0; s<n; ++s) {
+            float logit = bias;
+            for (int i=0; i<H; ++i) logit += confidence[i]*float(hidden[s*H+i]);
+            float trust = 1.f/(1.f+std::exp(-logit));
+            cumulative *= std::max(.5f*(trust+slots[s].probability), .35f);
+            if (s && cumulative<floor) break;
+            int winner = 0;
+            float best = -INFINITY;
+            for (int k=0; k<8; ++k) {
+                float correction = 0;
+                for (int r=0; r<64; ++r) {
+                    float q = float(proj[(rows+s)*256+s*64+r]);
+                    float p = float(proj[prev*256+((s+1)%4)*64+r]);
+                    float c = float(proj[(1+s*8+k)*256+r]);
+                    correction += q/(1.f+std::exp(-q))*p*c;
+                }
+                float score = slots[s].values[k]+correction/64;
+                if (score>best) { best=score; winner=k; }
+            }
+            ++stats.tree_slots;
+            stats.tree_changes += winner!=0;
+            prev = 1+s*8+winner;
+            ids.push_back(slots[s].ids[winner]);
+            if (ids.back()==2) break;
+        }
+        return true;
+    }
+
     const __nv_bfloat16 *a = nullptr, *b = nullptr;
     const float* position = nullptr;
     float* latent = nullptr;
@@ -326,6 +382,15 @@ struct NativeDmtp5 {
             dest = device;
             return true;
         };
+        if (head.codes) {
+            const float *cw=nullptr, *cb=nullptr;
+            if (!upload("dmtp5.W_tree", ncx::C_BF16, {4,64,3072}, tree) ||
+                !upload("dmtp5.conf_head.weight", ncx::C_F32, {1,3072}, cw) ||
+                !upload("dmtp5.conf_head.bias", ncx::C_F32, {1}, cb)) return false;
+            confidence.resize(3072);
+            NC_CUDA_CHECK(cudaMemcpy(confidence.data(), cw, 3072*sizeof(float), cudaMemcpyDeviceToHost));
+            NC_CUDA_CHECK(cudaMemcpy(&bias, cb, sizeof(float), cudaMemcpyDeviceToHost));
+        }
         latent = gpu.template dev_alloc<float>(64, err);
         return latent && upload("dmtp5.slot_pos_emb", ncx::C_F32, {4,3072}, position) &&
                upload("dmtp5.lora_A", ncx::C_BF16, {4,64,6144}, a) &&
@@ -2374,6 +2439,9 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     // Use the existing 4+tail decode path for 5/6 rows. Expanding the full
     // Q6 vocabulary head into the prefill workspace exceeds its allocation.
     impl_->long_verify = dmtp;
+    if (!opts.draft_vocab_file.empty() && (!dmtp || opts.gpu_ids.size()!=1)) {
+        err = "draft vocabulary requires single GPU DMTP5"; return false;
+    }
     if (dmtp && (!opts.load_mtp || !impl_->split_fast || opts.max_chunk < 6 ||
                  opts.mtp_depth < 1 || opts.mtp_depth > 5 || opts.graphs)) {
         err = "DMTP5 requires split-fast, MTP depth 1..5, chunk >=6 and graphs off"; return false;
@@ -2997,6 +3065,10 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
             if (H != 3072 || !cfg_.has_mtp || impl_->is_gguf || !impl_->st.find("mtp_linear.weight")) {
                 err = "DMTP5 needs native Nano MTP weights"; return false;
             }
+            if (!opts.draft_vocab_file.empty()) {
+                if (!impl_->mtp.adapter.head.init(gl, opts.draft_vocab_file, err)) return false;
+                std::fprintf(stderr, "[nc] DMTP5 DP4A 2-bit 16k+512, Q6 top64, LiteTree top8\n");
+            }
             if (!impl_->mtp.adapter.load(gl, opts.dmtp5_file, err)) return false;
             std::fprintf(stderr, "[nc] DMTP5 native anchor + 4 rank-64 LoRA slots loaded, depth=%d\n", opts.mtp_depth);
         }
@@ -3365,6 +3437,11 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
     if(tp_)return tp_->forward(*this,token_ids,T,0,nullptr,need_full_logits?out_last_logits:nullptr,out_greedy_id,err);
     if(!impl_->phase(T,stats_,err))return false;
+    if (!cur_pos_ && !images && !impl_->record_gdp_hist && impl_->mtp.adapter.head.codes) {
+        auto& gpu = impl_->gpus.front();
+        NC_CUDA_CHECK(cudaSetDevice(gpu.dev_id));
+        if (!impl_->mtp.adapter.head.begin(token_ids,T,gpu.stream,err)) return false;
+    }
     impl_->prefill=T>4 && !impl_->record_gdp_hist;
     if(impl_->prefill && impl_->cache_warm){
         for(auto& b:impl_->blocks) if(b.moe.adaptive)b.moe.adaptive->prompt.fill(0);
@@ -3704,11 +3781,22 @@ bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_
     return step_split(last_token,depth,out_tokens,err,nullptr);
 }
 
+bool NcEngine::step_mtp_sampled(int token, int depth, std::vector<int>& out,
+                                std::string& err, const Sampler& sample) {
+    out.clear();
+    if (tp_ || opts_.dmtp5_file.empty() || !sample) {
+        err = "sampled MTP requires native split DMTP5"; return false;
+    }
+    return step_split(token,depth,out,err,nullptr,&sample);
+}
+
 bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
-                          std::string& err,std::vector<float>* first_logits) {
+                          std::string& err,std::vector<float>* first_logits, const Sampler* sample) {
     if (!impl_->mtp.loaded || depth <= 0 || (impl_->split_fast && cur_pos_>=opts_.max_ctx-1)) {
         int nxt = 0;
-        if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) return false;
+        std::vector<float> row;
+        if (!forward_tokens(&last_token, 1, sample!=nullptr, sample ? &row : nullptr, sample ? nullptr : &nxt, err)) return false;
+        if (sample) nxt = (*sample)(row);
         out_tokens.push_back(nxt);
         return true;
     }
@@ -3732,6 +3820,7 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
     if(impl_->cache_budget)impl_->admissions.begin(impl_->cache_budget);
     std::vector<int> draft_ids;
     draft_ids.reserve((size_t)depth);
+    draft::Top anchor{};
     int cur_tok = last_token;
     __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
@@ -3740,6 +3829,12 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
         impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                             opts_.shortcut_overlap, opts_.promote_thresh, stats_);
         cur_h = gl.d_final_h;
+        if (m.adapter.head.codes) {
+            if (!m.adapter.head.shortlist(cur_h,1,&anchor,gl.stream,err)) return false;
+            draft_ids.push_back(anchor.ids[0]);
+            if (anchor.ids[0]==2 || !draft_allowed(anchor.probability,opts_.mtp_floor)) depth=1;
+            break;
+        }
         nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream);
         nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
         int pair[2]={};
@@ -3773,16 +3868,21 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
                                  gl.d_final_h + size_t(i)*H, opts_.shortcut_overlap, 0, stats_, i);
         }
         m.pos = anchor_pos;
-        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, depth-1, gl.d_fp8_deq, gl.stream);
-        for (int i = 0; i < depth-1; ++i)
-            nc_argmax_f32(gl.d_logits + size_t(i)*cfg_.vocab_size, cfg_.vocab_size,
-                          gl.d_argmax_id+i, gl.d_argmax_val+i, gl.stream);
-        int slots[4];
-        NC_CUDA_CHECK(cudaMemcpyAsync(slots, gl.d_argmax_id, (depth-1)*sizeof(int), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        for (int i = 0; i < depth-1; ++i) {
-            draft_ids.push_back(slots[i]);
-            if (slots[i] == 2) break;
+        if (m.adapter.head.codes) {
+            if (!m.adapter.rescore(gl,impl_->tok_embeddings.get(),anchor.probability,depth-1,
+                                   draft_ids,opts_.mtp_floor,stats_,err)) return false;
+        } else {
+            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, depth-1, gl.d_fp8_deq, gl.stream);
+            for (int i = 0; i < depth-1; ++i)
+                nc_argmax_f32(gl.d_logits + size_t(i)*cfg_.vocab_size, cfg_.vocab_size,
+                              gl.d_argmax_id+i, gl.d_argmax_val+i, gl.stream);
+            int slots[4];
+            NC_CUDA_CHECK(cudaMemcpyAsync(slots, gl.d_argmax_id, (depth-1)*sizeof(int), cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            for (int i = 0; i < depth-1; ++i) {
+                draft_ids.push_back(slots[i]);
+                if (slots[i] == 2) break;
+            }
         }
     }
 
@@ -3805,11 +3905,11 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
     m.loaded = old_mtp_flag;
     if (!ok) return false;
 
-    // 3. Exact greedy verification over all Vlen<=6 verify positions in ONE single batched lm_head read!
+    // 3. Score all verify positions with the full target head.
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     if(!impl_->verify_ready){
     nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream);
-    for (int i = 0; i < Vlen; ++i) {
+    if (!sample) for (int i = 0; i < Vlen; ++i) {
         nc_argmax_f32(gl.d_logits + (size_t)i * cfg_.vocab_size, cfg_.vocab_size,
                       gl.d_argmax_id + i, gl.d_argmax_val + i, gl.stream);
     }
@@ -3820,7 +3920,18 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
             size_t(cfg_.vocab_size)*sizeof(float),cudaMemcpyDeviceToHost,gl.stream));
     }
     std::vector<int> target_ids((size_t)Vlen);
-    NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+    if (sample) {
+        // Deterministic proposals. Draw exactly once per committed target row,
+        // including the correction or bonus. Never advance RNG for stale rows.
+        std::vector<float> row(cfg_.vocab_size);
+        for (int i=0; i<Vlen; ++i) {
+            NC_CUDA_CHECK(cudaMemcpyAsync(row.data(), gl.d_logits+size_t(i)*row.size(),
+                          row.size()*sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+            target_ids[i] = (*sample)(row);
+            if (i==Vlen-1 || target_ids[i]==2 || target_ids[i]!=draft_ids[i]) break;
+        }
+    } else NC_CUDA_CHECK(cudaMemcpyAsync(target_ids.data(), gl.d_argmax_id, (size_t)Vlen * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
     NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
     if(opts_.split_profile){
         stats_.draft_ms+=std::chrono::duration<double,std::milli>(draft_end-start).count();
@@ -3892,10 +4003,16 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
         m.pos = saved_mtp_pos + accepted + 1;
-    } else if (dmtp) {
-        // The verifier already appended the real target pairs to the anchor KV.
-        m.pos = saved_mtp_pos + accepted + 1;
-    } else {
+    }
+    if (dmtp) {
+        // Verification disabled MTP. Replace tentative slot KV with accepted
+        // token/target-state pairs, after the one committed anchor row.
+        m.pos = saved_mtp_pos + 1;
+        if (accepted)
+            impl_->run_mtp_batch(gl,cfg_,draft_ids.data(),gl.d_final_h,accepted,nullptr,
+                                 opts_.shortcut_overlap,0,stats_);
+        if (m.adapter.head.codes && !m.adapter.head.note(out_tokens,gl.stream,err)) return false;
+    } else if (accepted == int(draft_ids.size())) {
         // All drafts accepted + bonus token! Fill the 1 missing MTP KV slot for draft_{depth-1} so MTP cache stays 100% contiguous!
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         // At K=0 the rejected draft already appended the one committed

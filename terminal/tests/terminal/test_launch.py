@@ -329,6 +329,14 @@ class RunConfig(unittest.TestCase):
             (root / "DMTP5.strata").touch()
             self.assertEqual(runner.native_nano_config()["sampling"], {"temperature": 0.0})
             self.assertIn("--dmtp5", runner.plan()["args"])
+            vocab = root / "draft32k.i32"
+            s.extra["--draft-vocab-file"] = str(vocab)
+            with self.assertRaises(LaunchError):
+                runner.check_own_files()
+            vocab.touch()
+            runner.check_own_files()
+            args = runner.plan()["args"]
+            self.assertEqual(args[args.index("--draft-vocab-file") + 1], str(vocab))
             s.vision = "cpu"
             with self.assertRaises(LaunchError):
                 runner.check_own_files()

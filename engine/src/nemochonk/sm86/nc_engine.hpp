@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -81,6 +82,7 @@ struct NcEngineOpts {
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     int mtp_depth = 3;                  // native split 1..3, DMTP5 and TP4 1..5
+    std::string draft_vocab_file;
     std::string dmtp5_file;             // optional distilled Nano slot adapters
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // NCV1 projection after each wide residual write
@@ -102,6 +104,7 @@ struct NcStats {
     uint64_t cache_d2d = 0, cache_submits = 0, cache_commits = 0;
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
+    uint64_t tree_slots = 0, tree_changes = 0;
     uint64_t mtp_steps = 0;
     uint64_t cpu_groups = 0, draft_misses = 0, draft_lookups = 0, draft_calls = 0;
     uint64_t widths[6] = {}, reload_bytes = 0;
@@ -161,6 +164,8 @@ public:
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
     // drafts up to `depth` tokens, verifies them in one trunk batch, rolls back state for rejected tokens,
     // and appends all accepted tokens (plus bonus token) to `out_tokens`.
+    using Sampler = std::function<int(const std::vector<float>&)>;
+    bool step_mtp_sampled(int token, int depth, std::vector<int>& out, std::string& err, const Sampler& sample);
     bool step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err);
     bool set_mtp_floor(float floor);
 
@@ -177,7 +182,7 @@ public:
 
 private:
     bool step_split(int token,int depth,std::vector<int>& out,std::string& err,
-                    std::vector<float>* first_logits);
+                    std::vector<float>* first_logits, const Sampler* sample = nullptr);
     struct Tp;
     std::unique_ptr<Tp> tp_;
     struct Cvec;

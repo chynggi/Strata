@@ -175,7 +175,8 @@ void print_usage() {
         "  --top-k N              Top-k cutoff (default: 0 = off)\n"
         "  --seed N               RNG seed (default: 42)\n"
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
-        "  --dmtp5 FILE           Use distilled Nano slots with native MTP (greedy split)\n"
+        "  --dmtp5 FILE           Use distilled Nano slots with native MTP (split)\n"
+        "  --draft-vocab-file FILE  Enable two-bit DMTP5 and LiteTree with draft32k IDs\n"
         "  --mtp-depth K          Alias for --mtp-drafts, split 1..3, DMTP5 1..5\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --cvec FILE            Project wide residual streams using an NCV1 basis\n"
@@ -346,9 +347,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision*
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
                 if (emit(next_id)) break;
-                if (paths.empty() && opts.load_mtp && temp <= 0.0f) {
+                if (paths.empty() && opts.load_mtp && (temp <= 0.0f || !opts.dmtp5_file.empty())) {
                     std::vector<int> step_toks;
-                    if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+                    bool ok = temp > 0.0f
+                        ? eng.step_mtp_sampled(next_id, std::min(opts.mtp_depth, max_new-gen_cnt-1), step_toks, err,
+                            [&](const std::vector<float>& row) { return sample_logits(row,temp,top_p,min_p,top_k,rng); })
+                        : eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err);
+                    if (!ok) {
                         failed = true;
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
@@ -380,7 +385,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision*
             if (terminal && failed) continue;
             if (!opts.dmtp5_file.empty() && eng.stats().mtp_steps) {
                 const auto& s = eng.stats();
-                std::fprintf(stderr, "[nc] DMTP5 steps=%llu accepted=%llu/%llu verify_widths=%llu,%llu,%llu,%llu,%llu,%llu\n",
+                std::fprintf(stderr, "[nc] DMTP5 temp=%.3f tree_changes=%llu/%llu steps=%llu accepted=%llu/%llu verify_widths=%llu,%llu,%llu,%llu,%llu,%llu\n",
+                    temp, (unsigned long long)s.tree_changes, (unsigned long long)s.tree_slots,
                     (unsigned long long)s.mtp_steps, (unsigned long long)s.mtp_accepted, (unsigned long long)s.mtp_drafted,
                     (unsigned long long)s.widths[0], (unsigned long long)s.widths[1], (unsigned long long)s.widths[2],
                     (unsigned long long)s.widths[3], (unsigned long long)s.widths[4], (unsigned long long)s.widths[5]);
@@ -464,6 +470,7 @@ int main(int argc, char** argv) {
         else if (a == "--graphs") opts.graphs = opts.stable = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
+        else if (a == "--draft-vocab-file") opts.draft_vocab_file = nx();
         else if (a == "--dmtp5") opts.dmtp5_file = nx();
         else if (a == "--vision-native") native_vision = true;
         else if (a == "--terminal-protocol") terminal_protocol = true;
@@ -744,9 +751,13 @@ int main(int argc, char** argv) {
         if (next_id == TekkenTokenizer::ID_EOS) break;
         if (gen_cnt >= gen_n) break;
 
-        if (opts.load_mtp && temp <= 0.0f) {
+        if (opts.load_mtp && (temp <= 0.0f || !opts.dmtp5_file.empty())) {
             std::vector<int> step_toks;
-            if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+            bool ok = temp > 0.0f
+                ? eng.step_mtp_sampled(next_id, std::min(opts.mtp_depth, gen_n-gen_cnt-1), step_toks, err,
+                    [&](const std::vector<float>& row) { return sample_logits(row,temp,top_p,min_p,top_k,rng); })
+                : eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err);
+            if (!ok) {
                 std::fprintf(stderr, "\nERROR in MTP decode: %s\n", err.c_str());
                 return 1;
             }
