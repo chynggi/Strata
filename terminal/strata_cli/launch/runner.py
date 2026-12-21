@@ -3946,6 +3946,10 @@ class Runner:
         from strata_control import discovery
         from strata_control.discovery import MTP_FETCH_GB
         s = self.s
+        if s.native_nano:
+            local = bool(s.engine_path and Path(s.engine_path).is_file())
+            return {"gb": 0, "parts": [], "engine_missing": not local, "engine_usable": local,
+                    "own_files": True, "engine": s.engine_path, "text": "Native Nano uses local files only."}
         if S.is_hy4_gguf(s):
             from strata_control import hy4_flash
             exe = hy4_flash.engine_path(s, self.catalog.src)
@@ -4182,7 +4186,7 @@ class Runner:
         s = self.s
         if s.native_nano:
             cfg = self.native_nano_config()
-            return {"model": {"title": cfg["model_name"]}, "download": {"gb": 0, "text": "local files"},
+            return {"model": {"title": cfg["model_name"]}, "download": self.download_plan(),
                     "context": s.context, "parallel": 1, "engine": cfg["exe"], "args": cfg["args"]}
         self.keep_saved_off()                                # the plan names the drafter the start will run
         self.keep_saved_word()

@@ -321,6 +321,10 @@ class RunConfig(unittest.TestCase):
             self.assertIn("--terminal-protocol", cfg["args"])
             self.assertNotIn("--vision-native", cfg["args"])
             s.vision = "gpu"
+            self.assertEqual(runner.download_gb(), 0)
+            self.assertEqual(runner.model_state().parts, [])
+            self.assertEqual(runner.download_plan()["parts"], [])
+            self.assertTrue(runner.download_plan()["engine_usable"])
             self.assertIn("--vision-native", runner.plan()["args"])
             self.assertNotIn("sampling", runner.native_nano_config())
             s.extra["--dmtp5"] = str(root / "DMTP5.strata")

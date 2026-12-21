@@ -177,6 +177,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
     data = Path(data_dir) if data_dir else None
     if model_path:
         st.own_files = True
+        if family == "nemochonk" and model == "native-sm86":
+            # Pixtral is in the checkpoint. The native runner validates the local tokenizer.
+            return st
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
