@@ -41,6 +41,8 @@ Starts on an 8 GiB graphics card with RAM or SSD overflow, and runs faster with 
 
 [Strata packs on Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [Engine guide](docs/NEMOCHONK.md)
 
+For native Nano safetensors on an SM86 GPU, use the [standalone CUDA build and routing profile](engine/src/nemochonk/sm86/SM86_FINAL.md). The Terminal uses the packaged engine for `.strata` files.
+
 </details>
 
 <details>
