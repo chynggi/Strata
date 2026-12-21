@@ -3269,8 +3269,13 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
                               bool need_full_logits,
                               std::vector<float>* out_last_logits,
                               int* out_greedy_id,
-                              std::string& err) {
+                              std::string& err, const std::vector<uint16_t>* images) {
     if (T <= 0) return true;
+    size_t image_row = 0;
+    if (images && (tp_ || images->size() != size_t(cfg_.dim) * std::count(token_ids, token_ids + T, 10))) {
+        err = "image_token_count or unsupported TP mode";
+        return false;
+    }
     if (cur_pos_ + T > opts_.max_ctx) {
         err = "context overflow: pos=" + std::to_string(cur_pos_) + " + T=" + std::to_string(T) +
               " > max_ctx=" + std::to_string(opts_.max_ctx);
@@ -3287,7 +3292,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
     if(!impl_->prefill && !impl_->record_gdp_hist && impl_->cache_budget)
         impl_->admissions.begin(impl_->cache_budget);
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
-    const bool pipe = opts_.split_pipe && opts_.graphs && !do_dump && T>opts_.max_chunk;
+    const bool pipe = !images && opts_.split_pipe && opts_.graphs && !do_dump && T>opts_.max_chunk;
     // Keep all asynchronous token transfers immutable until the last stage drains.
     int* prompt = reinterpret_cast<int*>(impl_->h_emb_stage);
     if(pipe)for(int i=0;i<T;i++)prompt[i]=token_ids[i]>=0 && token_ids[i]<cfg_.vocab_size ? token_ids[i]:0;
@@ -3304,7 +3309,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         bool verify=impl_->record_gdp_hist && T==4;
         // A one-row adaptive verifier records GDP history and must not
         // replay the ordinary one-row graph (which also updates draft state).
-        bool graph=opts_.graphs && !do_dump && ((T==1 && !impl_->record_gdp_hist) || verify) &&
+        bool graph=!images && opts_.graphs && !do_dump && ((T==1 && !impl_->record_gdp_hist) || verify) &&
                    !(cur_pos_+1<128 && cur_pos_+T>=128) &&
                    !(cur_pos_<cfg_.dsa_topk && cur_pos_+T>cfg_.dsa_topk);
         int slot=(verify?3:0)+(cur_pos_+chunk>cfg_.dsa_topk?2:(cur_pos_+chunk>=128?1:0));
@@ -3328,6 +3333,17 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         }else{
             NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in,impl_->h_emb_stage,
                 size_t(chunk)*H*2,cudaMemcpyHostToDevice,g0.stream));
+        }
+        // Each [IMG] cell replaces one embedding before expansion to the residual streams.
+        if (images) {
+            for (int i = 0; i < chunk;) {
+                if (token_ids[done+i] != 10) { ++i; continue; }
+                int first = i;
+                while (i < chunk && token_ids[done+i] == 10) ++i;
+                NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in + size_t(first)*H, images->data() + image_row*H,
+                                              size_t(i-first)*H*2, cudaMemcpyHostToDevice, g0.stream));
+                image_row += i-first;
+            }
         }
         nc_embed_to_wide_streams(g0.d_emb_in, g0.d_streams, chunk, H, R, g0.stream);
         {
@@ -3495,7 +3511,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
         // If MTP is loaded and this is a multi-token prefill, populate MTP KV cache in ONE batched pass
         // including the boundary pair (token[done], prev_chunk_last_h) when done > 0!
-        if (impl_->mtp.loaded && T > 1) {
+        if (!images && impl_->mtp.loaded && T > 1) {
             if (done > 0 && impl_->mtp.pos < opts_.max_ctx) {
                 impl_->pipe_ids=pipe?prompt+done:nullptr;
                 impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,

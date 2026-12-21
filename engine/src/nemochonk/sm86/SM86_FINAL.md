@@ -149,8 +149,17 @@ the same staged warmup, and check asynchronous admission with real weights.
 
 Use the Terminal and SM86 binary from this fork together. Put the converted
 Tekken tokenizer and chat template in a `tokenizer` folder beside the executable.
-The preset uses the native safetensors directory. It runs one text request at
+The preset uses the native safetensors directory. It runs one request at
 a time. The engine chooses expert slots after allocating the context.
+
+For pictures, add `--vision gpu` and allow room for image processing with
+`--set vram-reserve-gb=4.0` on a 48 GiB card. The engine loads the BF16 Pixtral
+encoder and projector from the same safetensors as the language model.
+Requests containing images skip MTP for the whole response, including when a
+client resends a picture from an earlier turn. For text-only requests, the
+engine uses MTP when enabled and the client sets temperature to zero. The
+Terminal defaults to temperature 1.0 for this model.
+Use `--vision off` to start without the encoder.
 
 With `$Engine`, `$Weights` and `$Hot` set to the executable, checkpoint directory
 and routing profile above, save the preset once. This example assumes a single

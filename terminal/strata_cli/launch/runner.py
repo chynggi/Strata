@@ -4150,15 +4150,17 @@ class Runner:
                      model / "params.json", model / "tekken.json", model / "consolidated.safetensors.index.json"):
             if not path.is_file():
                 raise LaunchError(f"Missing native Nano file: {path}", code=2)
-        if s.parallel not in (None, 1) or s.vision not in (None, "off") or len(s.gpus or [0]) != 1:
-            raise LaunchError("Native Nano supports one GPU, one request and text only in this preset.", code=2)
+        if s.parallel not in (None, 1) or s.vision not in (None, "off", "on", "gpu") or len(s.gpus or [0]) != 1:
+            raise LaunchError("Native Nano supports one GPU, one request and GPU vision in this preset.", code=2)
         ctx = s.context or 8704
         if not 1 <= ctx <= 1048576:
             raise LaunchError("Native Nano context must be between 1 and 1048576.", code=2)
         args = ["--terminal-protocol", "--model", str(model), "--ctx", str(ctx), "--gpus", "1",
                 "--gpu-ids", str((s.gpus or [0])[0])]
         changes, env = S.as_argv_changes(s.extra, frozenset())
-        reserved = set(args) | {"--serve", "--chat", "--bench", "--info", "--version", "--help"}
+        if s.vision in ("gpu", "on"):
+            args.append("--vision-native")
+        reserved = set(args) | {"--vision-native", "--serve", "--chat", "--bench", "--info", "--version", "--help"}
         for key, value in changes.items():
             if key in reserved:
                 raise LaunchError(f"Reserved native Nano argument: {key}", code=2)

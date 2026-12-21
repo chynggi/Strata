@@ -4,9 +4,13 @@
 // BF16 matrices are uploaded as they are.  Activations are bf16 (reference numerics) or fp32 (precise mode).
 #include "ncx_vision.hpp"
 
+#ifdef NC_NATIVE_VISION
+#include "../sm86/nc_safetensors.hpp"
+#else
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_vision_cpu.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -252,11 +256,47 @@ struct GpuVision {
         return true;
     }
 
+#ifdef NC_NATIVE_VISION
+    bool load(const strata::nemochonk::SafetensorsDir& pk, std::string& err) {
+#else
     bool load(const ncx::Pack& pk, std::string& err) {
+#endif
         VCK(cudaSetDevice(dev));
         VCK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         VCB(cublasCreate(&cb));
         VCB(cublasSetStream(cb, st));
+#ifdef NC_NATIVE_VISION
+        // Native Nano keeps all 30 Pixtral layers in BF16, including the two RMS norms.
+        auto f32 = [&](const std::string& name, float** dst) -> bool {
+            std::vector<float> data;
+            if (!pk.read_as_f32(name, data, 2048, err) || !dalloc((void**)dst, 2048 * sizeof(float), err)) return false;
+            VCK(cudaMemcpy(*dst, data.data(), 2048 * sizeof(float), cudaMemcpyHostToDevice));
+            return true;
+        };
+        auto matrix = [&](const std::string& name, int n, int k, void** dst) -> bool {
+            auto t = pk.find(name);
+            if (!t || t->shape.empty() || t->shape[0] != n) {
+                err = "missing or incompatible vision tensor: " + name;
+                return false;
+            }
+            const size_t count = size_t(n) * k;
+            std::vector<uint16_t> data(count);
+            if (!pk.read_bf16(name, data.data(), count, err) || !dalloc(dst, count * 2, err)) return false;
+            VCK(cudaMemcpy(*dst, data.data(), count * 2, cudaMemcpyHostToDevice));
+            return true;
+        };
+        auto bmat = [&](const std::string& name, BMat& m) {
+            m.N = (&m == &patch || &m == &merger) ? 2048 : 3072;
+            m.K = &m == &patch ? 588 : &m == &merger ? 8192 : &m == &w_in ? 2048 : 3072;
+            return matrix(name, m.N, m.K, (void**)&m.w);
+        };
+        auto qmat = [&](const std::string& name, QMat& m) {
+            m.N = name.find("feed_forward.w1.") != std::string::npos ||
+                  name.find("feed_forward.w3.") != std::string::npos ? 6144 : 2048;
+            m.K = name.find("feed_forward.w2.") != std::string::npos ? 6144 : 2048;
+            return matrix(name, m.N, m.K, (void**)&m.raw);
+        };
+#else
         auto get = [&](const std::string& name, int code) -> const ncx::Tensor* {
             const ncx::Tensor* t = pk.find(name);
             if (!t) err = "vision pack: missing tensor " + name;
@@ -297,6 +337,7 @@ struct GpuVision {
             wscr_elems = std::max(wscr_elems, n);
             return upload(t, (void**)&m.raw);
         };
+#endif
         bool ok = bmat("vision_encoder.patch_conv.weight", patch) && f32("vision_encoder.ln_pre.weight", &ln_pre);
         layers.resize(30);
         for (int l = 0; ok && l < 30; ++l) {
@@ -315,7 +356,7 @@ struct GpuVision {
             err = "vision pack: unexpected projector shapes";
             return false;
         }
-        if (!dalloc(&wscr, wscr_elems * (fp32 ? 4 : 2), err)) return false;
+        if (wscr_elems && !dalloc(&wscr, wscr_elems * (fp32 ? 4 : 2), err)) return false;
         float fr[64];
         for (int j = 0; j < 64; ++j) fr[j] = 1.0f / std::pow(10000.0f, (float)(2 * j) / 128.0f);
         if (!dalloc((void**)&d_fr, sizeof(fr), err)) return false;
@@ -334,9 +375,13 @@ struct GpuVision {
     }
     template <typename T>
     bool qlinear(const QMat& m, const T* X, int M, T* Y, std::string& err) {
+#ifdef NC_NATIVE_VISION
+        return gemm<T>((const T*)m.raw, m.N, m.K, X, M, (size_t)m.K, Y, err);
+#else
         if (sizeof(T) == 2) ncx::launch_decode_bf16(ncx::C_S8_K, m.raw, m.N, m.K, m.fwht, nullptr, (bf16*)wscr, st);
         else ncx::launch_decode_f32(ncx::C_S8_K, m.raw, m.N, m.K, m.fwht, nullptr, (float*)wscr, st);
         return gemm<T>((const T*)wscr, m.N, m.K, X, M, (size_t)m.K, Y, err);
+#endif
     }
     template <typename T>
     bool blinear(const BMat& m, const T* X, int M, size_t ldx, T* Y, std::string& err) {
@@ -463,7 +508,9 @@ void GpuVision::ncxv_f32_to_bf16(const float* a, bf16* b, size_t cnt) { k_f32_to
 struct NcxVisionImpl {
     bool gpu = false;
     std::unique_ptr<GpuVision> g;
+#ifndef NC_NATIVE_VISION
     std::unique_ptr<ncxv::CpuVision> c;
+#endif
 };
 
 NcxVision::NcxVision() {}
@@ -472,7 +519,12 @@ NcxVision::~NcxVision() {}
 bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& err) {
     err.clear();
     impl.reset(new NcxVisionImpl());
+#ifdef NC_NATIVE_VISION
+    strata::nemochonk::SafetensorsDir pk;
+    if (!use_gpu || fp32_activations) { err = "native vision requires GPU BF16"; return false; }
+#else
     ncx::Pack pk;
+#endif
     if (!pk.open(vision_pack, err)) return false;
     if (!pk.find("vision_encoder.patch_conv.weight")) {
         err = "not a Vision pack (no vision_encoder.patch_conv.weight): " + vision_pack;
@@ -488,7 +540,9 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
             impl.reset();
             return false;
         }
-    } else {
+    }
+#ifndef NC_NATIVE_VISION
+    else {
         impl->c.reset(new ncxv::CpuVision());
         impl->c->threads = threads;
         impl->c->round_bf16 = !fp32_activations;
@@ -497,6 +551,7 @@ bool NcxVision::load(const std::string& vision_pack, bool use_gpu, std::string& 
             return false;
         }
     }
+#endif
     return true;
 }
 
@@ -511,7 +566,10 @@ bool NcxVision::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
         return false;
     }
     grid_h = h / 28, grid_w = w / 28;
-    return impl->gpu ? impl->g->encode(chw, h, w, out, last_ms, err) : impl->c->encode(chw, h, w, out, last_ms, err);
+#ifndef NC_NATIVE_VISION
+    if (!impl->gpu) return impl->c->encode(chw, h, w, out, last_ms, err);
+#endif
+    return impl->g->encode(chw, h, w, out, last_ms, err);
 }
 
 size_t NcxVision::vram_bytes() const {
@@ -520,7 +578,11 @@ size_t NcxVision::vram_bytes() const {
 }
 size_t NcxVision::ram_bytes() const {
     if (!impl) return 0;
+#ifdef NC_NATIVE_VISION
+    return 0;
+#else
     return impl->gpu ? 0 : impl->c->ram_bytes();
+#endif
 }
 bool NcxVision::on_gpu() const { return impl && impl->gpu; }
 

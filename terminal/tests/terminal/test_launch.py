@@ -319,6 +319,13 @@ class RunConfig(unittest.TestCase):
             self.assertEqual((cfg["host"], cfg["port"], cfg["parallel"]), ("0.0.0.0", 13121, 1))
             self.assertNotIn("api_key", runner.plan())
             self.assertIn("--terminal-protocol", cfg["args"])
+            self.assertNotIn("--vision-native", cfg["args"])
+            s.vision = "gpu"
+            self.assertIn("--vision-native", runner.plan()["args"])
+            s.vision = "cpu"
+            with self.assertRaises(LaunchError):
+                runner.check_own_files()
+            s.vision = "off"
             for flag, value in (("--ctx", "1048576"), ("--cvec-scale", "0.7")):
                 self.assertEqual(cfg["args"][cfg["args"].index(flag) + 1], value)
             s.parallel = 2

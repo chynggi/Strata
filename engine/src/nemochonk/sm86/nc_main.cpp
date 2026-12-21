@@ -1,5 +1,6 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
+#include "../ncx/ncx_vision.hpp"
 #include "nc_engine.hpp"
 #include "nc_gguf.hpp"
 #include "nc_tekken.hpp"
@@ -184,6 +185,7 @@ void print_usage() {
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
         "  --repeats N            Benchmark repeats (default: 1)\n"
         "  --serve                Run Strata engine line protocol (stdin/stdout)\n"
+        "  --vision-native        Load Nano BF16 vision weights for Terminal image requests\n"
         "  --terminal-protocol    Emit Strata Terminal T, PP and DONE records with --serve\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
@@ -235,10 +237,28 @@ int run_info(const std::string& model_dir) {
     return 0;
 }
 
-int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal) {
+static bool encode_images(NcxVision& vision, const std::vector<std::string>& paths,
+                          size_t expected, std::vector<uint16_t>& embeddings, std::string& err) {
+    for (const auto& path : paths) {
+        int h=0, w=0, gh=0, gw=0;
+        std::vector<float> pixels;
+        std::vector<uint16_t> rows;
+        if (!ncx_load_image_rgb(path, 0, 0, pixels, &h, &w)) { err = "cannot decode image"; return false; }
+        if (!vision.encode(pixels.data(), h, w, rows, gh, gw, err)) return false;
+        if (rows.size() != size_t(gh)*gw*3072 || embeddings.size()+rows.size() > expected*3072) {
+            err = "unexpected image grid"; return false;
+        }
+        embeddings.insert(embeddings.end(), rows.begin(), rows.end());
+    }
+    if (embeddings.size() != expected*3072) { err = "image_token_count"; return false; }
+    return true;
+}
+
+int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision* vision) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
+    std::printf("INFO engine=%s images=%d arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
+                vision ? "nano-sm86" : "strata-nemochonk-serve-0", int(vision != nullptr),
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
     std::printf(terminal ? "READY %d\n" : "READY %d 2\n", opts.max_ctx);
@@ -256,6 +276,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal) {
             int top_k = 0;
             uint64_t seed = 42;
             std::string tok_csv;
+            std::vector<std::string> paths;
             std::string tok;
             while (iss >> tok) {
                 if (tok.rfind("temperature=", 0) == 0) temp = std::stof(tok.substr(12));
@@ -263,6 +284,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal) {
                 else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
                 else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
                 else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
+                else if (tok.rfind("image=", 0) == 0) {
+                    std::string path;
+                    for (size_t i = 6; i < tok.size(); ++i) {
+                        if (tok.compare(i, 3, "%20") == 0) { path += ' '; i += 2; }
+                        else if (tok.compare(i, 3, "%25") == 0) { path += '%'; i += 2; }
+                        else path += tok[i];
+                    }
+                    paths.push_back(path);
+                }
                 else tok_csv = tok;
             }
             auto ids = parse_csv_ints(tok_csv);
@@ -279,9 +309,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal) {
             std::vector<float> logits;
             int next_id = 0;
             std::string err;
+            std::vector<uint16_t> embeddings;
             auto t0 = std::chrono::steady_clock::now();
+            if (!paths.empty() && (!vision || !encode_images(*vision, paths, std::count(ids.begin(), ids.end(), 10), embeddings, err))) {
+                std::printf("ERR image_failed %s\n", vision ? err.c_str() : "vision disabled");
+                std::fflush(stdout);
+                continue;
+            }
             if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                                    temp > 0.0f ? &logits : nullptr, &next_id, err,
+                                    paths.empty() ? nullptr : &embeddings)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
@@ -307,7 +344,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal) {
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
                 if (emit(next_id)) break;
-                if (opts.load_mtp && temp <= 0.0f) {
+                if (paths.empty() && opts.load_mtp && temp <= 0.0f) {
                     std::vector<int> step_toks;
                     if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
                         failed = true;
@@ -363,7 +400,7 @@ int main(int argc, char** argv) {
     int top_k = 0;
     uint64_t seed = 42;
     bool do_info = false, do_bench = false, do_serve = false;
-    bool terminal_protocol = false;
+    bool terminal_protocol = false, native_vision = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -418,6 +455,7 @@ int main(int argc, char** argv) {
         else if (a == "--graphs") opts.graphs = opts.stable = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
+        else if (a == "--vision-native") native_vision = true;
         else if (a == "--terminal-protocol") terminal_protocol = true;
         else if (a == "--model") opts.model_dir = nx();
         else if (a == "--chat") chat_msg = nx();
@@ -507,13 +545,27 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[nc] Tekken v15 tokenizer loaded (%d vocab) in %.2fs\n", tok.vocab_size, ts);
     }
 
+    NcxVision vision;
+    if (native_vision) {
+        if (!do_serve || !terminal_protocol || opts.gpu_ids.size() != 1) {
+            std::fprintf(stderr, "--vision-native requires --serve --terminal-protocol and one GPU\n");
+            return 2;
+        }
+        vision.cuda_device = opts.gpu_ids.front();
+        vision.fp32_activations = false;
+        if (!vision.load(opts.model_dir, true, err)) {
+            std::fprintf(stderr, "ERROR loading native vision: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[nc] native Pixtral BF16 loaded (%zu MiB)\n", vision.vram_bytes() >> 20);
+    }
     NcEngine eng;
     if (!eng.load(opts, err)) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
     }
 
-    if (do_serve) return run_serve(eng, opts, terminal_protocol);
+    if (do_serve) return run_serve(eng, opts, terminal_protocol, native_vision ? &vision : nullptr);
 
     if (do_bench) {
         auto pp_lens = parse_csv_ints(pp_csv);

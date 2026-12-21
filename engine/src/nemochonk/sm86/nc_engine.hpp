@@ -154,7 +154,7 @@ public:
                         bool need_full_logits,
                         std::vector<float>* out_last_logits,
                         int* out_greedy_id,
-                        std::string& err);
+                        std::string& err, const std::vector<uint16_t>* images = nullptr);
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
