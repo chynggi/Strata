@@ -4,8 +4,7 @@
 // host copy, the streaming blocks, the snapshots (format +32) and the pool sizes are INT8's.  Only the byte differs:
 // E4M3 (1 sign, 4 exponent, 3 mantissa bits, bias 7, max 448, no infinity, NaN = 0x7F / 0xFF, never written):
 //     scale = fp16(max|x| / 448),  code = e4m3(x / scale)  (round to nearest even, saturating),  x' = fp16(e4m3 * scale)
-// The conversions are plain integer / float arithmetic (no cuda_fp8.h), so the same code runs on CUDA of every
-// architecture and on HIP.
+// The portable conversion is the default. Optional Ada+ path from zacharyblasczyk/Strata 350c59a3b.
 //
 // COMPILED ONLY WHERE THE BUILD ASKS FOR IT: STRATA_KV_FP8 is defined by cmake/strata_geometry.cmake for every geometry
 // except the default flash_next (the q4_lite builds), so the Flash-Next engine's kernels and their parameter lists are the
@@ -15,6 +14,14 @@
 
 #include <cstdint>
 #include <cstring>
+
+#if defined(STRATA_KV_FP8_HW) && defined(__CUDACC__) && !defined(__HIPCC__)
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#define STRATA_KVF8_NATIVE 1
+#endif
+#endif
 
 #if defined(__HIPCC__)
 #define STRATA_KVF8_MEMCPY __builtin_memcpy   // clang HIP with the MSVC STL (Windows): std::memcpy is host-only inside a __host__ __device__ function
@@ -47,6 +54,9 @@ inline constexpr float kKvFp8Max = 448.0f;
 
 /// E4M3 byte -> float (exact).  Codes 0x7F / 0xFF (NaN) are never written; they would decode to 480.
 STRATA_KVF8_HD float kv_fp8_to_f32(uint8_t c) {
+#if defined(STRATA_KVF8_NATIVE)
+    return __half2float(static_cast<__half>(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(c), __NV_E4M3)));
+#else
     const uint32_t mag = (uint32_t) (c & 0x7F);
     uint32_t bits;
     float f;
@@ -58,10 +68,15 @@ STRATA_KVF8_HD float kv_fp8_to_f32(uint8_t c) {
         STRATA_KVF8_MEMCPY(&f, &bits, 4);
     }
     return (c & 0x80) ? -f : f;
+#endif
 }
 
 /// float -> E4M3 byte, round to nearest even, saturating at +-448 (NaN -> 0).
 STRATA_KVF8_HD uint8_t kv_fp8_from_f32(float x) {
+#if defined(STRATA_KVF8_NATIVE)
+    if (!(x == x) || x == 0.0f) return 0;
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
+#else
     float a = x < 0.0f ? -x : x;
     if (!(a == a)) return 0;
     if (a > kKvFp8Max) a = kKvFp8Max;
@@ -80,7 +95,15 @@ STRATA_KVF8_HD uint8_t kv_fp8_from_f32(float x) {
         if (code > 0x7Eu) code = 0x7Eu;
     }
     return (uint8_t) (code | (x < 0.0f ? 0x80u : 0u));
+#endif
 }
+
+#if defined(STRATA_KV_FP8_HW) && defined(__CUDACC__) && !defined(__HIPCC__)
+/// Two packed E4M3 bytes (low byte -> .x, high byte -> .y) -> exact __half2 via Ada+ hardware cvt.
+__device__ __forceinline__ __half2 kv_fp8x2_to_half2(uint16_t pair) {
+    return static_cast<__half2>(__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3));
+}
+#endif
 
 }  // namespace strata::kernels
 

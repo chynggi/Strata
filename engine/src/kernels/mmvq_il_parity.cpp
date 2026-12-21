@@ -434,7 +434,7 @@ int check_tables() {
         ++bad;
         std::printf("FAIL table: the sm_60 table is not the P100's\n");
     }
-    // sm_89 one column: only Q3_K with the tables on (the 4070 and the 4080 agree), else none; wider than 4: the plain kernels
+    // sm_89 one column: only Q3_K with the tables on (the 4070 and the 4080 agree), else none
     if (native_mmvq_il_rows_for(89, 11, 1, 2560) != 0 || native_mmvq_il_rows_for(89, 11, 1, 6144) != (opt89 ? 1 : 0) ||
         native_mmvq_il_rows_for(89, 12, 1, 6144) != 0) {
         ++bad;
@@ -460,7 +460,18 @@ int check_tables() {
             std::printf("FAIL table: the sm_80 table is not the CMP 170HX's\n");
         }
     }
-    if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 5, 2560) != 0 ||
+    const char* wide = std::getenv("STRATA_MMVQ_IL_WIDE");
+    const bool wide_on = !wide || wide[0] != '0';
+    const char* wide89 = std::getenv("STRATA_MMVQ_IL_89_WIDE");
+    const bool ada_wide = wide_on && opt89 && wide89 && std::atoi(wide89) == 1;
+    if (native_mmvq_il_rows_for(89, 12, 5, 2560) != (ada_wide ? 2 : 0) ||
+        native_mmvq_il_rows_for(89, 14, 8, 12288) != (ada_wide ? 4 : 0) ||
+        native_mmvq_il_rows_for(862, 23, 2, 12288) != 4 ||
+        native_mmvq_il_rows_for(862, 12, 5, 2560) != (wide_on ? 4 : 0)) {
+        ++bad;
+        std::printf("FAIL table: RTX 3090 or Ada wide rows\n");
+    }
+    if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 9, 2560) != 0 ||
         native_mmvq_il_rows_for(86, 12, 5, 2560) != 0 || native_mmvq_il_rows_for(120, 12, 9, 2560) != 0) {
         ++bad;
         std::printf("FAIL table: an unknown type or ncols must be 0\n");

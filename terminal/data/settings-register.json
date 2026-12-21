@@ -48686,6 +48686,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVQ_IL_3090",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 5647,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1201",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MMVQ_IL_TABLE.md:15"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Use RTX 3090 tables on CUDA sm_86 with 80 or more SMs, ahead of the RTX 3090 Ti profile.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_IL_89",
    "backends": [
     "cuda-hip"
@@ -48725,6 +48755,42 @@
    "status": "opt-in",
    "owner": "kernels/mmvq_il_parity.cpp",
    "note": "[auto] documented for users (docs/DETAILS.md:1315), 2 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MMVQ_IL_89_WIDE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/mmvq_il_parity.cpp",
+     "line": 465,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 5593,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MMVQ_IL_TABLE.md:17"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Use the RTX 4070 table for 5 to 8 columns when Ada and wide tables are enabled.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -70021,6 +70087,36 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/NVIDIA_V100.md:65), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q8_HOIST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 1757,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MMVQ_IL_TABLE.md:19"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA sm_80 or newer. Load Q8_0 weights for several rows before computing the dots for 3 to 8 columns.",
    "retire_after": "",
    "retired_in": ""
   },

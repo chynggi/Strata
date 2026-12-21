@@ -1548,7 +1548,7 @@ template<> struct B6X<SmallTraits<Q80Block, 8>> {
     }
 };
 
-template<typename F, int NCOLS, int ROWS>
+template<typename F, int NCOLS, int ROWS, bool HOIST = false>
 __device__ __forceinline__ void b6_mmvq_rows_impl(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                                     float* __restrict__ y, int n_in, int n_out) {
     using XB = B6X<F>;
@@ -1563,10 +1563,17 @@ __device__ __forceinline__ void b6_mmvq_rows_impl(const typename F::Block* __res
         typename XB::X xv[NCOLS];
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) xv[j] = XB::xload(x + std::size_t(j) * x_stride + kby, kqs);
+        // RubenTorney, alesha-pro/Strata 86253c2c2. Issue all Q8_0 row loads before the first dot.
+        typename XB::W weights[ROWS];
+        if constexpr (HOIST) {
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i)
+                if (row0 + i < n_out) weights[i] = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+        }
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
-                const typename XB::W wv = XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
+                const typename XB::W wv = HOIST ? weights[i] : XB::wload(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) tmp[j][i] += XB::dot(wv, xv[j]);
             }
@@ -1593,11 +1600,11 @@ __device__ __forceinline__ void b6_mmvq_rows_impl(const typename F::Block* __res
     }
 }
 
-template<typename F, int NCOLS, int ROWS>
+template<typename F, int NCOLS, int ROWS, bool HOIST = false>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                     float* __restrict__ y, int n_in, int n_out) {
-    b6_mmvq_rows_impl<F, NCOLS, ROWS>(w, x, y, n_in, n_out);
+    b6_mmvq_rows_impl<F, NCOLS, ROWS, HOIST>(w, x, y, n_in, n_out);
 }
 
 #if defined(__HIPCC__)
@@ -1744,6 +1751,22 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
         return true;
     }
 }
+
+bool q8_hoist_on() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_Q8_HOIST");
+        return v && std::atoi(v) == 1;
+    }();
+    if (!enabled) return false;
+    int dev;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static thread_local int last = -1, major = 0;
+    if (dev != last) {
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        last = dev;
+    }
+    return major >= 8;
+}
 #endif
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -1751,6 +1774,17 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 3 && NCOLS <= 8) {
+        if (g_multi_exact && n_in >= 32 && n_in % 32 == 0 && n_out > 0 &&
+            (n_out >= 8192 || n_out < 2048 || n_in < 1024) && q8_hoist_on()) {
+            const dim3 block(WARP, WARPS);
+            if (NCOLS >= 5 && n_out >= 8192)
+                b6_mmvq_rows_kernel<F, NCOLS, 4, true><<<unsigned((n_out + 3u) / 4), block, 0, s>>>(w, x, y, n_in, n_out);
+            else
+                b6_mmvq_rows_kernel<F, NCOLS, 2, true><<<unsigned((n_out + 1u) / 2), block, 0, s>>>(w, x, y, n_in, n_out);
+            return;
+        }
+    }
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
 #endif
     if (!g_multi_exact) {
@@ -5409,8 +5443,33 @@ constexpr IlRows58 kIlRows58_86[] = {   // RTX 3090 Ti (sm_86, STRATA_RTX30_Q4=1
     {11, {{0, 0, 2, 2, 4}, {0, 4, 1, 1, 1}, {0, 4, 4, 4, 4}, {0, 4, 4, 4, 4}}},   // Q3_K
 };
 #endif  // STRATA_RTX30_CUDA
+// RTX 3090 (alesha-pro/Strata 86253c2c2). Key 861 is reserved for the RTX 3090 Ti profile.
+constexpr IlRows kIlRows_862[] = {
+    {23, {{0, 4, 2, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 2, 2, 2}}},   // IQ4_XS
+    {12, {{0, 2, 2, 4, 4}, {1, 2, 2, 4, 4}, {0, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 0, 0, 4, 4}, {0, 2, 4, 4, 4}, {0, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 0, 2, 2}, {0, 0, 1, 4, 4}, {0, 4, 4, 4, 4}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 2}, {0, 4, 2, 4, 2}, {0, 4, 1, 2, 2}}},   // Q3_K
+};
+constexpr IlRows58 kIlRows58_862[] = {   // RTX 3090 (sm_86, 82 SMs); rows 4 runs as 2 at 5+ cols
+    {23, {{0, 4, 4, 2, 4}, {0, 4, 4, 4, 2}, {0, 2, 4, 4, 2}, {1, 4, 2, 4, 1}}},   // IQ4_XS
+    {12, {{0, 4, 2, 4, 4}, {0, 0, 2, 4, 4}, {0, 4, 4, 4, 4}, {0, 2, 4, 4, 4}}},   // Q4_K
+    {13, {{0, 2, 2, 2, 2}, {0, 4, 4, 2, 2}, {0, 4, 4, 2, 2}, {1, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 4, 4, 2, 2}, {0, 2, 2, 4, 4}, {0, 2, 2, 2, 2}, {0, 2, 4, 2, 2}}},   // Q6_K
+    {11, {{0, 2, 2, 2, 2}, {0, 4, 4, 2, 4}, {0, 4, 4, 4, 1}, {1, 2, 2, 2, 2}}},   // Q3_K
+};
+// g0083/Strata dee5c5e21. Only used with STRATA_MMVQ_IL_89_WIDE=1.
+constexpr IlRows58 kIlRows58_89[] = {   // Ada RTX 4070 (sm_89): mmvq_il_parity --bench --emit-table (bitwise)
+    {23, {{0, 4, 4, 2, 2}, {0, 4, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 1, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 2, 2, 2, 2}, {0, 4, 2, 4, 4}, {0, 2, 2, 4, 4}, {0, 4, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 2, 2, 2, 2}, {1, 4, 4, 4, 4}, {0, 4, 4, 2, 2}, {0, 1, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 2, 1, 4, 4}, {0, 2, 4, 2, 2}, {2, 2, 4, 2, 2}, {0, 1, 1, 4, 4}}},   // Q6_K
+    {11, {{2, 4, 2, 2, 4}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 4, 2, 4, 2}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
+    {89, kIlRows58_89, sizeof(kIlRows58_89) / sizeof(IlRows58)},
+    {862, kIlRows58_862, sizeof(kIlRows58_862) / sizeof(IlRows58)},
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
 #ifdef STRATA_RTX30_CUDA
@@ -5448,6 +5507,7 @@ constexpr Il1Rows kIl1Rows_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two runs 
 };
 struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
 constexpr Il1Arch kIl1Arch[] = {
+    {862, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
     {70, kIl1Rows_70, sizeof(kIl1Rows_70) / sizeof(Il1Rows)},
     {80, kIl1Rows_80, sizeof(kIl1Rows_80) / sizeof(Il1Rows)},
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
@@ -5473,6 +5533,7 @@ bool il_89_opt_in() {
 }
 struct IlArch { int cc; const IlRows* t; size_t n; };
 constexpr IlArch kIlArch[] = {
+    {862, kIlRows_862, sizeof(kIlRows_862) / sizeof(IlRows)},
     {60, kIlRows_60, sizeof(kIlRows_60) / sizeof(IlRows)},   // Pascal GP100: measured on a Tesla P100
     {61, kIlRows_61, sizeof(kIlRows_61) / sizeof(IlRows)},   // Pascal with dp4a: measured on a Tesla P40
     {75, kIlRows_75, sizeof(kIlRows_75) / sizeof(IlRows)},   // Turing: measured on an RTX 2080 Ti
@@ -5527,6 +5588,13 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     if (ncols > 4) {   // 147-verify: 5..8 columns, only where a card measured its table
         static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
         if (!wide) return 0;
+        if (cc == 89) {
+            static const bool explicit_ada = [] {
+                const char* v = std::getenv("STRATA_MMVQ_IL_89_WIDE");
+                return v && std::atoi(v) == 1;
+            }();
+            if (!explicit_ada || !il_89_opt_in()) return 0;
+        }
         if (type == 11 && !il_q3k_on()) return 0;
         for (const Il58Arch& a : kIl58Arch)
             if (a.cc == cc)
@@ -5576,6 +5644,10 @@ int il_cc() {
         int sms = 0;
         if (cc[dev] == 120 && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
             cc[dev] = 1201;
+        const char* large86 = std::getenv("STRATA_MMVQ_IL_3090");
+        if (cc[dev] == 86 && large86 && std::atoi(large86) == 1 &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms >= 80)
+            cc[dev] = 862;
 #ifdef STRATA_RTX30_CUDA
         if (cc[dev] == 86 && strata::core::rtx30_q4_active(dev) &&
             strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_MMVQ_IL58", true))

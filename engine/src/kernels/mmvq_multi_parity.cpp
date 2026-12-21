@@ -57,6 +57,8 @@ struct Case {
 // the types a head or a projection can have in this model
 const Case CASES[] = {
     {"Q4_0", 2, 2048, 512, 32, 18, {0, -1}},          // Q40Block: half d
+    {"Q8_0 tail", 8, 1056, 513, 32, 34, {0, -1}},
+    {"Q8_0 wide", 8, 1024, 8195, 32, 34, {0, -1}},
     {"Q8_0", 8, 2048, 512, 32, 34, {0, -1}},          // Q80Block: half d
     {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},        // Q4KBlock: half2 dm
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
@@ -72,7 +74,7 @@ uint16_t sane_half(std::mt19937& rng) {
 }
 
 // T = 4 is the last width where the two layouts coincide, T = 5 the first where they differ
-const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8};
+const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 7, 8};
 constexpr int COINCIDE_MAX_T = 4;
 
 bool ck(cudaError_t e, const char* what) {
