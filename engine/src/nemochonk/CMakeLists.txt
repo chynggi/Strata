@@ -135,6 +135,8 @@ if(MSVC)
 endif()
 if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-nemochonk)
+elseif(MSVC AND _nc_standalone)
+  target_sources(strata-nemochonk PRIVATE "${_engine_root}/cmake/strata-utf8.manifest")
 endif()
 
 add_executable(nc_unit_test nc_unit_test.cpp)
