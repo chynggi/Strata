@@ -700,6 +700,6 @@ bool NcEngine::load(const NcEngineOpts& opts,std::string& err){
         }
     }
     if(opts.placement=="tp4"){err="TP4 needs official Nano and four resident GPUs";return false;}
-    if(opts.load_mtp && opts.mtp_depth>3){err="MTP depths 4 and 5 need TP4";return false;}
+    if(opts.load_mtp && opts.mtp_depth>3 && opts.dmtp5_file.empty()){err="MTP depths 4 and 5 need TP4 or DMTP5";return false;}
     return load_local(opts,-1,err);
 }

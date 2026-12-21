@@ -80,7 +80,8 @@ struct NcEngineOpts {
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
-    int mtp_depth = 3;                  // split 1..3, TP4 1..5 draft steps
+    int mtp_depth = 3;                  // native split 1..3, DMTP5 and TP4 1..5
+    std::string dmtp5_file;             // optional distilled Nano slot adapters
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     std::string cvec_file;              // NCV1 projection after each wide residual write
     float cvec_scale = 1.0f;
@@ -103,7 +104,7 @@ struct NcStats {
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
     uint64_t cpu_groups = 0, draft_misses = 0, draft_lookups = 0, draft_calls = 0;
-    uint64_t widths[4] = {}, reload_bytes = 0;
+    uint64_t widths[6] = {}, reload_bytes = 0;
     double draft_ms = 0, verify_ms = 0, hot_ms = 0, wait_ms = 0, draft_wait_ms = 0;
     uint64_t four_windows = 0, four_misses = 0, four_groups = 0;
     double four_hot_ms = 0, four_verify_ms = 0;

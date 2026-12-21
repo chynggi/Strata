@@ -175,7 +175,8 @@ void print_usage() {
         "  --top-k N              Top-k cutoff (default: 0 = off)\n"
         "  --seed N               RNG seed (default: 42)\n"
         "  --mtp 0|1              Enable MTP speculative head (default: 0)\n"
-        "  --mtp-depth K          Alias for --mtp-drafts, split supports 1..3\n"
+        "  --dmtp5 FILE           Use distilled Nano slots with native MTP (greedy split)\n"
+        "  --mtp-depth K          Alias for --mtp-drafts, split 1..3, DMTP5 1..5\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
         "  --cvec FILE            Project wide residual streams using an NCV1 basis\n"
         "  --cvec-scale F         Multiply per-direction strengths (default: 1.0)\n"
@@ -305,6 +306,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision*
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
 
             eng.reset_state();
+            eng.reset_stats();
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
             int next_id = 0;
@@ -376,6 +378,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision*
             auto tg1 = std::chrono::steady_clock::now();
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
             if (terminal && failed) continue;
+            if (!opts.dmtp5_file.empty() && eng.stats().mtp_steps) {
+                const auto& s = eng.stats();
+                std::fprintf(stderr, "[nc] DMTP5 steps=%llu accepted=%llu/%llu verify_widths=%llu,%llu,%llu,%llu,%llu,%llu\n",
+                    (unsigned long long)s.mtp_steps, (unsigned long long)s.mtp_accepted, (unsigned long long)s.mtp_drafted,
+                    (unsigned long long)s.widths[0], (unsigned long long)s.widths[1], (unsigned long long)s.widths[2],
+                    (unsigned long long)s.widths[3], (unsigned long long)s.widths[4], (unsigned long long)s.widths[5]);
+            }
             if (terminal)
                 std::printf("DONE %d %zu %.2f %.2f %s\n", gen_cnt, ids.size(), pp_ms, tg_ms, eos ? "stop" : "length");
             else std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
@@ -400,7 +409,7 @@ int main(int argc, char** argv) {
     int top_k = 0;
     uint64_t seed = 42;
     bool do_info = false, do_bench = false, do_serve = false;
-    bool terminal_protocol = false, native_vision = false;
+    bool terminal_protocol = false, native_vision = false, depth_set = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -455,6 +464,7 @@ int main(int argc, char** argv) {
         else if (a == "--graphs") opts.graphs = opts.stable = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
+        else if (a == "--dmtp5") opts.dmtp5_file = nx();
         else if (a == "--vision-native") native_vision = true;
         else if (a == "--terminal-protocol") terminal_protocol = true;
         else if (a == "--model") opts.model_dir = nx();
@@ -482,7 +492,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") top_k = std::atoi(nx().c_str());
         else if (a == "--seed") seed = std::stoull(nx().c_str());
         else if (a == "--mtp") opts.load_mtp = (std::atoi(nx().c_str()) != 0);
-        else if (a == "--mtp-depth" || a == "--mtp-drafts") opts.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--mtp-depth" || a == "--mtp-drafts") { opts.mtp_depth = std::atoi(nx().c_str()); depth_set = true; }
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--cvec") opts.cvec_file = nx();
         else if (a == "--cvec-scale") {
@@ -518,6 +528,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (do_info) return run_info(opts.model_dir);
+    if (!opts.dmtp5_file.empty()) {
+        opts.load_mtp = true;
+        if (!depth_set) opts.mtp_depth = 5;
+    }
 
     if (num_gpus_flag > 0) {
         opts.gpu_ids.clear();

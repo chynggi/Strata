@@ -322,6 +322,13 @@ class RunConfig(unittest.TestCase):
             self.assertNotIn("--vision-native", cfg["args"])
             s.vision = "gpu"
             self.assertIn("--vision-native", runner.plan()["args"])
+            self.assertNotIn("sampling", runner.native_nano_config())
+            s.extra["--dmtp5"] = str(root / "DMTP5.strata")
+            with self.assertRaises(LaunchError):
+                runner.check_own_files()
+            (root / "DMTP5.strata").touch()
+            self.assertEqual(runner.native_nano_config()["sampling"], {"temperature": 0.0})
+            self.assertIn("--dmtp5", runner.plan()["args"])
             s.vision = "cpu"
             with self.assertRaises(LaunchError):
                 runner.check_own_files()

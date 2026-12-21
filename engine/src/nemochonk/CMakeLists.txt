@@ -207,15 +207,7 @@ if(_nc_standalone OR STRATA_BUILD_TESTS)
 endif()
 
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----
-enable_language(C)
-set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
-add_library(ncx_zstd STATIC
-  ${_ncx_zd}/common/debug.c ${_ncx_zd}/common/entropy_common.c ${_ncx_zd}/common/error_private.c
-  ${_ncx_zd}/common/fse_decompress.c ${_ncx_zd}/common/xxhash.c ${_ncx_zd}/common/zstd_common.c
-  ${_ncx_zd}/decompress/huf_decompress.c ${_ncx_zd}/decompress/zstd_ddict.c
-  ${_ncx_zd}/decompress/zstd_decompress.c ${_ncx_zd}/decompress/zstd_decompress_block.c)
-target_include_directories(ncx_zstd PUBLIC ${_ncx_zd} ${_ncx_zd}/common ${_ncx_zd}/decompress)
-target_compile_definitions(ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+include(ncx/zstd.cmake)
 add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pack.cpp ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp)
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)

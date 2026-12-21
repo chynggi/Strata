@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "../ncx/ncx_pack.hpp"
 #include "nc_split_policy.hpp"
 #include "nc_live_cache.hpp"
 #include "nc_dense_lowbit_sm86.cuh"
@@ -279,7 +280,7 @@ struct GdpState {
     __nv_bfloat16* k_conv = nullptr;
     __nv_bfloat16* v_conv = nullptr;
     float* ssm = nullptr;
-    // Optional on-device history for zero-replay MTP verify rollback [4, ...]
+    // Optional on-device history for zero-replay MTP verify rollback [up to 6, ...]
     __nv_bfloat16* q_conv_hist = nullptr;
     __nv_bfloat16* k_conv_hist = nullptr;
     __nv_bfloat16* v_conv_hist = nullptr;
@@ -292,7 +293,66 @@ struct DsaCache {
     __nv_bfloat16* idx_k_cache = nullptr;
 };
 
+// The native checkpoint already has the draft block. Only read the distilled
+// adapter tensors from the companion pack; leave its quantized copy of the block on disk.
+struct NativeDmtp5 {
+    const __nv_bfloat16 *a = nullptr, *b = nullptr;
+    const float* position = nullptr;
+    float* latent = nullptr;
+
+    template<class Device>
+    bool load(Device& gpu, const std::string& file, std::string& err) {
+        ncx::Pack pack;
+        if (!pack.open(file, err)) return false;
+        const auto* arch = pack.manifest.get("architecture");
+        if (!arch || arch->str != "nemochonk_mistral5_nano_95b_a7b_dmtp5") {
+            err = "expected Nano DMTP5 companion pack"; return false;
+        }
+        auto upload = [&](const char* name, int code, std::vector<int64_t> shape, auto& dest) -> bool {
+            using T = std::remove_const_t<std::remove_pointer_t<std::remove_reference_t<decltype(dest)>>>;
+            const auto* t = pack.find(name);
+            size_t count = 1;
+            for (int64_t d : shape) count *= size_t(d);
+            if (!t || t->shape != shape || t->code != code || t->bytes != count * sizeof(T) ||
+                t->off < pack.sec_off[1] || t->bytes > pack.sec_len[1] ||
+                t->off - pack.sec_off[1] > pack.sec_len[1] - t->bytes) {
+                err = std::string("invalid DMTP5 tensor: ") + name; return false;
+            }
+            T* device = gpu.template dev_alloc<T>(count, err);
+            if (!device) return false;
+            std::vector<T> data(count);
+            if (!pack.pread_all(data.data(), t->off, t->bytes)) { err = "DMTP5 read failed"; return false; }
+            NC_CUDA_CHECK(cudaMemcpy(device, data.data(), t->bytes, cudaMemcpyHostToDevice));
+            dest = device;
+            return true;
+        };
+        latent = gpu.template dev_alloc<float>(64, err);
+        return latent && upload("dmtp5.slot_pos_emb", ncx::C_F32, {4,3072}, position) &&
+               upload("dmtp5.lora_A", ncx::C_BF16, {4,64,6144}, a) &&
+               upload("dmtp5.lora_B", ncx::C_BF16, {4,3072,64}, b);
+    }
+};
+
+static __global__ void dmtp_down(const __nv_bfloat16* x, const __nv_bfloat16* a, float* z) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    float v = 0;
+    for (int k = threadIdx.x & 31; k < 6144; k += 32)
+        v = fmaf(__bfloat162float(a[row * 6144 + k]), __bfloat162float(x[k]), v);
+    for (int k = 16; k; k /= 2) v += __shfl_down_sync(0xffffffff, v, k);
+    if (!(threadIdx.x & 31)) z[row] = v;
+}
+
+static __global__ void dmtp_up(const float* z, const __nv_bfloat16* b, const float* pos, __nv_bfloat16* y) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32;
+    int lane = threadIdx.x & 31;
+    float v = __bfloat162float(b[row*64 + lane]) * z[lane] +
+              __bfloat162float(b[row*64 + lane+32]) * z[lane+32];
+    for (int k = 16; k; k /= 2) v += __shfl_down_sync(0xffffffff, v, k);
+    if (!lane) y[row] = __float2bfloat16(__bfloat162float(y[row]) + pos[row] + v);
+}
+
 struct MtpWeights {
+    NativeDmtp5 adapter;
     bool loaded = false;
     int gpu_slot = 0;
     __nv_bfloat16* norm_e = nullptr;
@@ -713,6 +773,7 @@ struct NcEngine::Impl {
     std::map<std::string,std::vector<uint64_t>> profile;
     std::ofstream trace;
     int rank=-1;
+    bool long_verify=false;
     float* partial=nullptr;
     unsigned* gate_counts=nullptr;
     int packing(const std::string& name) const {
@@ -807,7 +868,7 @@ struct NcEngine::Impl {
 
     bool upload_linear(GpuCtx& g, const std::string& weight_name, int N, int K, NcLinearWeight& out, std::string& err) {
         out = NcLinearWeight{};
-        out.tp=rank>=0;
+        out.tp=rank>=0 || long_verify;
         out.N = N;
         out.K = K;
         g.max_linear_elems = std::max(g.max_linear_elems, (size_t)N * (size_t)K);
@@ -918,7 +979,7 @@ struct NcEngine::Impl {
         }
 
         out = NcLinearWeight{};
-        out.tp=rank>=0;
+        out.tp=rank>=0 || long_verify;
         out.N = total_N;
         out.K = K;
         out.is_fp8 = is_fp8;
@@ -2129,7 +2190,7 @@ struct NcEngine::Impl {
     // Batched MTP forward (T=1 for drafting/boundary, T=chunk-1 for fast prefill KV catchup)
     const int* pipe_ids=nullptr;
     void run_mtp_batch(GpuCtx& gl, const NcConfig& cfg, const int* tok_ids, const __nv_bfloat16* prev_h,
-                       int T, __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats) {
+                       int T, __nv_bfloat16* out_h, bool overlap_cpu, int promote_thresh, NcStats& stats, int slot = -1) {
         if (T <= 0) return;
         const int H = cfg.dim;
         auto& m = mtp;
@@ -2158,6 +2219,11 @@ struct NcEngine::Impl {
         nc_concat_bf16(gl.d_normed, gl.d_ffn_in, gl.d_mtp_concat, T, H, gl.stream);
         nc_linear(gl.cublas, gl.d_mtp_concat, m.linear, gl.d_mtp_x, T, gl.d_fp8_deq, gl.stream);
 
+        if (slot >= 0) {
+            auto& a = m.adapter;
+            dmtp_down<<<8,256,0,gl.stream>>>(gl.d_mtp_concat, a.a + slot*64*6144, a.latent);
+            dmtp_up<<<384,256,0,gl.stream>>>(a.latent, a.b + slot*3072*64, a.position + slot*3072, gl.d_mtp_x);
+        }
         cudaMemcpyAsync(gl.d_mtp_res, gl.d_mtp_x, (size_t)T * H * 2, cudaMemcpyDeviceToDevice, gl.stream);
         nc_rmsnorm_bf16(gl.d_mtp_x, m.attn_norm, gl.d_normed, T, H, cfg.norm_eps, gl.stream);
 
@@ -2304,6 +2370,14 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
     impl_->admissions={};
     impl_->prefill=false;
     impl_->split_fast = rank<0 && opts.split_fast;
+    const bool dmtp = !opts.dmtp5_file.empty();
+    // Use the existing 4+tail decode path for 5/6 rows. Expanding the full
+    // Q6 vocabulary head into the prefill workspace exceeds its allocation.
+    impl_->long_verify = dmtp;
+    if (dmtp && (!opts.load_mtp || !impl_->split_fast || opts.max_chunk < 6 ||
+                 opts.mtp_depth < 1 || opts.mtp_depth > 5 || opts.graphs)) {
+        err = "DMTP5 requires split-fast, MTP depth 1..5, chunk >=6 and graphs off"; return false;
+    }
     if((opts.mtp_floor!=0 || opts.reclaim_prefill || opts.route_packet || opts.split_profile ||
         opts.split_segments || opts.draft_slots!=-1 || opts.last_slots!=-1) && !impl_->split_fast){
         err="split tuning requires --split-fast on split placement";return false;
@@ -2865,10 +2939,10 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
                 if (!(gs.v_conv = g.dev_alloc<__nv_bfloat16>((size_t)cfg_.gdp_v_dim() * 3, err))) return false;
                 if (!(gs.ssm    = g.dev_alloc<float>((size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
                 if (opts.load_mtp) {
-                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)(rank>=0?6:4) * cfg_.gdp_q_dim() * 3, err))) return false;
-                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)(rank>=0?6:4) * cfg_.gdp_k_dim() * 3, err))) return false;
-                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)(rank>=0?6:4) * cfg_.gdp_v_dim() * 3, err))) return false;
-                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)(rank>=0?6:4) * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
+                    if (!(gs.q_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)(rank>=0 || dmtp ? 6 : 4) * cfg_.gdp_q_dim() * 3, err))) return false;
+                    if (!(gs.k_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)(rank>=0 || dmtp ? 6 : 4) * cfg_.gdp_k_dim() * 3, err))) return false;
+                    if (!(gs.v_conv_hist = g.dev_alloc<__nv_bfloat16>((size_t)(rank>=0 || dmtp ? 6 : 4) * cfg_.gdp_v_dim() * 3, err))) return false;
+                    if (!(gs.ssm_hist    = g.dev_alloc<float>((size_t)(rank>=0 || dmtp ? 6 : 4) * cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim, err))) return false;
                 }
             } else {
                 if (!impl_->load_dsa(g, mpref + ".attention", cfg_, bw.dsa, err)) return false;
@@ -2914,11 +2988,18 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
         if (!impl_->upload_linear(gl, "output.weight", cfg_.vocab_size/(rank>=0?4:1), H, gl.output_w, err)) return false;
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
-        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)4 * cfg_.vocab_size, err))) return false;
+        if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)(dmtp ? 6 : 4) * cfg_.vocab_size, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(6*33, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(6*33, err))) return false;
         gl.head_bytes=gl.allocated-gl.block_bytes-gl.scratch;
 
+        if (dmtp) {
+            if (H != 3072 || !cfg_.has_mtp || impl_->is_gguf || !impl_->st.find("mtp_linear.weight")) {
+                err = "DMTP5 needs native Nano MTP weights"; return false;
+            }
+            if (!impl_->mtp.adapter.load(gl, opts.dmtp5_file, err)) return false;
+            std::fprintf(stderr, "[nc] DMTP5 native anchor + 4 rank-64 LoRA slots loaded, depth=%d\n", opts.mtp_depth);
+        }
         if (opts.load_mtp && cfg_.has_mtp && !impl_->is_gguf && impl_->st.find("mtp_linear.weight")) {
             auto& m = impl_->mtp;
             m.gpu_slot = n_gpus - 1;
@@ -3173,7 +3254,7 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
                 (impl_->blocks[b].spec.mixer==MixerKind::GDP ? gdp : dsa)++;
             size_t kv=size_t(opts.max_ctx)*(2*cfg_.head_dim+cfg_.dsa_head_dim)*2;
             size_t recurrent=size_t(gdp)*(6*cfg_.gdp_conv_dim()+4*cfg_.gdp_n_v_heads*cfg_.gdp_v_head_dim*cfg_.gdp_qk_head_dim);
-            size_t history=opts.load_mtp ? recurrent*4 : 0;
+            size_t history=opts.load_mtp ? recurrent*(rank>=0 || dmtp ? 6 : 4) : 0;
             NC_CUDA_CHECK(cudaMemGetInfo(&free_b,&tot_b));
             std::fprintf(stderr,"[bytes] gpu=%d scratch=%zu wy=%zu slab=%zu blocks=%zu kv=%zu recurrent=%zu history=%zu head=%zu draft=%zu draft_kv=%zu allocated=%zu used=%zu free=%zu\n",
                 gi,g.scratch,g.wy_bytes,opts.stage_min?2*g.slab_size*impl_->eb.total():size_t(0),
@@ -3284,7 +3365,7 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
     if(tp_)return tp_->forward(*this,token_ids,T,0,nullptr,need_full_logits?out_last_logits:nullptr,out_greedy_id,err);
     if(!impl_->phase(T,stats_,err))return false;
-    impl_->prefill=T>4;
+    impl_->prefill=T>4 && !impl_->record_gdp_hist;
     if(impl_->prefill && impl_->cache_warm){
         for(auto& b:impl_->blocks) if(b.moe.adaptive)b.moe.adaptive->prompt.fill(0);
         if(impl_->mtp.moe.adaptive)impl_->mtp.moe.adaptive->prompt.fill(0);
@@ -3631,7 +3712,8 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
         out_tokens.push_back(nxt);
         return true;
     }
-    depth = impl_->split_fast ? std::min({depth,3,opts_.max_ctx-cur_pos_-1}) : std::min(depth,3); // history holds 1 + 3 = 4 positions
+    const bool dmtp = !opts_.dmtp5_file.empty();
+    depth = std::min({depth, dmtp ? 5 : 3, opts_.max_ctx-cur_pos_-1, opts_.max_chunk-1});
 
     const int H = cfg_.dim;
     auto& gl = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
@@ -3653,7 +3735,7 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
     int cur_tok = last_token;
     __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
-    for (int d = 0; d < depth; ++d) {
+    for (int d = 0; d < (dmtp ? 1 : depth); ++d) {
         if (m.pos >= opts_.max_ctx) break;
         impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                             opts_.shortcut_overlap, opts_.promote_thresh, stats_);
@@ -3671,9 +3753,37 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
         int pred=pair[0];
         float probability;
         std::memcpy(&probability,pair+1,sizeof(float));
+        if (dmtp) {
+            draft_ids.push_back(pred);
+            if (pred == 2 || !draft_allowed(probability, opts_.mtp_floor)) depth = 1;
+            break;
+        }
         if(!draft_allowed(probability,opts_.mtp_floor))break;
         draft_ids.push_back(pred);
         cur_tok = pred;
+    }
+
+    if (dmtp && depth > 1 && !draft_ids.empty()) {
+        // All slots see the same first draft and target hidden state. Reuse the
+        // tentative KV row so one slot never attends to another slot's output.
+        const int anchor_pos = m.pos;
+        for (int i = 0; i < depth - 1; ++i) {
+            m.pos = anchor_pos;
+            impl_->run_mtp_batch(gl, cfg_, draft_ids.data(), gl.d_saved_last_h, 1,
+                                 gl.d_final_h + size_t(i)*H, opts_.shortcut_overlap, 0, stats_, i);
+        }
+        m.pos = anchor_pos;
+        nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, depth-1, gl.d_fp8_deq, gl.stream);
+        for (int i = 0; i < depth-1; ++i)
+            nc_argmax_f32(gl.d_logits + size_t(i)*cfg_.vocab_size, cfg_.vocab_size,
+                          gl.d_argmax_id+i, gl.d_argmax_val+i, gl.stream);
+        int slots[4];
+        NC_CUDA_CHECK(cudaMemcpyAsync(slots, gl.d_argmax_id, (depth-1)*sizeof(int), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        for (int i = 0; i < depth-1; ++i) {
+            draft_ids.push_back(slots[i]);
+            if (slots[i] == 2) break;
+        }
     }
 
     // 2. SINGLE batched trunk verify pass on [last_token, draft_0, ..., draft_{k-1}] recording on-device GDP history!
@@ -3695,7 +3805,7 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
     m.loaded = old_mtp_flag;
     if (!ok) return false;
 
-    // 3. Exact greedy verification over all Vlen<=4 verify positions in ONE single batched lm_head read!
+    // 3. Exact greedy verification over all Vlen<=6 verify positions in ONE single batched lm_head read!
     NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
     if(!impl_->verify_ready){
     nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, Vlen, gl.d_fp8_deq, gl.stream);
@@ -3781,6 +3891,9 @@ bool NcEngine::step_split(int last_token,int depth,std::vector<int>& out_tokens,
         cur_pos_ = saved_pos + accepted + 1;
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
         cudaMemcpyAsync(gl.d_saved_last_h, gl.d_final_h + (size_t)accepted * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, gl.stream);
+        m.pos = saved_mtp_pos + accepted + 1;
+    } else if (dmtp) {
+        // The verifier already appended the real target pairs to the anchor KV.
         m.pos = saved_mtp_pos + accepted + 1;
     } else {
         // All drafts accepted + bonus token! Fill the 1 missing MTP KV slot for draft_{depth-1} so MTP cache stays 100% contiguous!

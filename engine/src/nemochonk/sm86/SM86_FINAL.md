@@ -158,7 +158,7 @@ encoder and projector from the same safetensors as the language model.
 Requests containing images skip MTP for the whole response, including when a
 client resends a picture from an earlier turn. For text-only requests, the
 engine uses MTP when enabled and the client sets temperature to zero. The
-Terminal defaults to temperature 1.0 for this model.
+Terminal defaults to temperature 1.0 for this model unless a preset overrides it.
 Use `--vision off` to start without the encoder.
 
 With `$Engine`, `$Weights` and `$Hot` set to the executable, checkpoint directory
@@ -180,3 +180,25 @@ strata launch --family nemochonk --model native-sm86 --engine-path "$Engine" --m
 Use `strata launch --preset mistral5-1m --yes --no-tui` for later starts.
 Use `strata launch --show-key --preset mistral5-1m` to see the key and
 `strata launch --stop --preset mistral5-1m` to stop the server.
+
+### Optional DMTP5 drafting for code
+
+For the native SM86 build, add these options to the preset creation command.
+Set `$Dmtp` to the path of `NemoChonk-Nano-95B-A7B-DMTP5.strata`. Replace
+the existing depth and floor settings with the values below.
+
+```powershell
+--set "dmtp5=$Dmtp" --set mtp-depth=5 --set mtp-floor=0.35 --effort high
+```
+
+The native path keeps the safetensors MTP block and the full vocabulary head.
+It loads the four rank-64 LoRA adapters and slot positions from the companion
+pack. The first draft's probability gates the four extra slots. Each slot
+uses the same anchor. The target checks the proposed tokens and keeps the
+matching prefix. This path omits the NCX proxy head, the pack's duplicate
+compressed MTP block, tree rescoring and the learned confidence head.
+
+The launcher sets temperature to zero for this option. A request with a
+positive temperature or an image skips drafting. The engine log reports
+accepted and proposed tokens and a histogram of verification widths from
+one to six. Width six means the target checked five drafts in that step.

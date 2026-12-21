@@ -45,7 +45,9 @@ endif()
 # Compile Strata native sk_codecs.cpp directly (matches engine/src/ling32/CMakeLists.txt; keeps check_isa_guard 0-violation clean!)
 list(APPEND _nc_core_srcs ${_engine_root}/src/quant/sk_codecs.cpp)
 
-add_library(nemochonk_core STATIC ${_nc_core_srcs})
+include(../ncx/zstd.cmake)
+add_library(nemochonk_core STATIC ${_nc_core_srcs} ../ncx/ncx_pack.cpp)
+target_link_libraries(nemochonk_core PRIVATE ncx_zstd)
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${_engine_root}/include

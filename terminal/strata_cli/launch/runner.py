@@ -4164,7 +4164,7 @@ class Runner:
         for key, value in changes.items():
             if key in reserved:
                 raise LaunchError(f"Reserved native Nano argument: {key}", code=2)
-            if key in ("--expert-profile", "--cvec") and value is not None and not Path(str(value)).is_file():
+            if key in ("--expert-profile", "--cvec", "--dmtp5") and value is not None and not Path(str(value)).is_file():
                 raise LaunchError(f"Missing file for {key}: {value}", code=2)
             if value is not None:
                 args.append(key)
@@ -4174,6 +4174,9 @@ class Runner:
                    model_name=model.name, args=args, host=acc.host_for(s.access, s.listen),
                    port=int(s.port), parallel=1, open_browser=False, reasoning_effort=s.effort or "low",
                    env={k: v for k, v in env.items() if v is not None})
+        if "--dmtp5" in args:
+            # The native verifier is greedy. A client can still choose sampling per request.
+            cfg["sampling"] = {"temperature": 0.0}
         if s.api_key or s.no_key:
             cfg["api_key"] = s.api_key or "none"
         return cfg
