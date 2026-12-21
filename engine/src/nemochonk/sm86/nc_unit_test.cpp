@@ -1184,8 +1184,55 @@ static bool test_live_cache() {
     return ok;
 }
 
+// With the same chunk boundaries, resuming must preserve the entire final
+// target distribution, including after speculative decode or a changed turn.
+static bool test_split_prefix(const char* model, const char* profile) {
+    NcEngineOpts opts;
+    opts.model_dir=model; opts.expert_profile=profile;
+    opts.max_ctx=8704; opts.max_chunk=256; opts.stage_min=128;
+    opts.placement="split"; opts.dense_quant="q6all"; opts.split_fast=true;
+    opts.stable=true; opts.cpu_q8=true; opts.cpu_threads=24; opts.route_packet=true;
+    opts.split_early_cpu=true; opts.load_mtp=true; opts.tp_mx_q8=0;
+    opts.fixed_slots=187;
+    NcEngine eng;
+    std::string err;
+    if (!eng.load(opts,err)) { std::fprintf(stderr,"%s\n",err.c_str()); return false; }
+    std::vector<int> ids(513);
+    for (int i=0;i<513;++i) ids[i]=1000+i;
+    std::vector<float> logits, reference;
+    int next=0;
+    auto run = [&](int size,int expected) {
+        int reused=0, last=0;
+        bool valid=true;
+        auto progress = [&](int read,int hit) {
+            valid &= read>last && read<size && hit==expected;
+            last=read;
+        };
+        if (!eng.prefill_prompt({ids.begin(),ids.begin()+size},nullptr,true,&logits,next,reused,progress,err)) {
+            std::fprintf(stderr,"%s\n",err.c_str()); return false;
+        }
+        std::printf("prompt=%d hit=%d expected=%d progress=%d\n",size,reused,expected,last);
+        return reused==expected && valid && last>0;
+    };
+    if (!run(513,0)) return false;
+    reference=logits;
+    std::vector<int> out;
+    if (!eng.step_mtp_greedy(next,3,out,err) || !run(513,512) || logits!=reference) return false;
+    ids[300]++;
+    if (!run(513,256)) return false;
+    reference=logits;
+    eng.reset_state();
+    if (!run(513,0) || logits!=reference) return false;
+    ids[0]++;
+    if (!run(512,0) || !run(513,512)) return false;
+    std::printf("[PASS/CHECK] split prefix resume, divergence and reset\n");
+    return true;
+}
+
 int main(int argc,char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if(argc==4 && !std::strcmp(argv[1],"--split-prefix"))
+        return test_split_prefix(argv[2],argv[3]) ? 0 : 1;
     if(argc==4 && !std::strcmp(argv[1],"--split-live"))
         return test_split_live(argv[2],argv[3]) ? 0 : 1;
     if(argc==4 && !std::strcmp(argv[1],"--split-refill"))

@@ -181,6 +181,26 @@ Use `strata launch --preset mistral5-1m --yes --no-tui` for later starts.
 Use `strata launch --show-key --preset mistral5-1m` to see the key and
 `strata launch --stop --preset mistral5-1m` to stop the server.
 
+### Repeated text prompts
+
+Add `--set prefix-cache=on` to a single-GPU split-fast preset with graphs
+off. The engine keeps up to six checkpoints for the current text prompt in
+host RAM. It reuses the matching prefix of the previous prompt, leaving at
+least one token to compute fresh logits. A change near the beginning may
+require a full read. An image request or a process restart clears the cache.
+The cache is shared by requests to this engine. Use it for a single trusted
+user. It does not save conversations to disk.
+
+The Terminal gets progress after chunks and reports reused tokens separately.
+The engine log shows the number of new tokens read and the total size of
+expert weights staged during that read. For long prompts try replacing
+`--set chunk=256` with `--set chunk=1024`. Larger chunks can reduce repeated
+transfers of expert weights. They also need more working memory and can
+leave less room for experts during generation.
+
+Run `nc_unit_test --split-prefix MODEL_DIR EXPERT_PROFILE` with local Nano
+weights to compare the final logits after resuming, editing and resetting.
+
 ### Optional DMTP5 drafting for code
 
 For the native SM86 build, add these options to the preset creation command.

@@ -105,6 +105,7 @@ struct NcStats {
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t tree_slots = 0, tree_changes = 0;
+    uint64_t staged_bytes = 0;
     uint64_t mtp_steps = 0;
     uint64_t cpu_groups = 0, draft_misses = 0, draft_lookups = 0, draft_calls = 0;
     uint64_t widths[6] = {}, reload_bytes = 0;
@@ -150,6 +151,11 @@ public:
 
     // Reset sequence state (KV caches, indexer K caches, GDP conv+ssm states, pos=0)
     void reset_state();
+
+    // Terminal request boundary. Prefixes belong to this engine alone.
+    bool prefill_prompt(const std::vector<int>& ids, const std::vector<uint16_t>* images,
+                        bool cache, std::vector<float>* logits, int& next, int& reused,
+                        const std::function<void(int,int)>& progress, std::string& err);
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,

@@ -709,6 +709,47 @@ struct NcEngine::Impl {
     bool peer_direct_signal = false;
     std::vector<BlockWeights> blocks;
     std::vector<GdpState> gdp_states;
+
+    // DSA and MTP keys/values are append-only. Only the recurrent state,
+    // previous trunk row and draft cursor need a copy (as in ncx_serve.inc).
+    struct Checkpoint {
+        int pos = 0, draft_pos = 0;
+        std::vector<unsigned char> data;
+    };
+    std::vector<Checkpoint> checkpoints;
+    std::vector<int> live_prompt;
+    bool caching = false;
+    std::function<void(int,int)> progress;
+    int resumed = 0;
+
+    bool transfer_state(Checkpoint& cp, const NcConfig& cfg, bool restore, std::string& err) {
+        auto& gpu = gpus.front();
+        NC_CUDA_CHECK(cudaSetDevice(gpu.dev_id));
+        const size_t q = size_t(cfg.gdp_q_dim())*6, k = size_t(cfg.gdp_k_dim())*6;
+        const size_t v = size_t(cfg.gdp_v_dim())*6, h = size_t(cfg.dim)*2;
+        const size_t s = size_t(cfg.gdp_n_v_heads)*cfg.gdp_v_head_dim*cfg.gdp_qk_head_dim*sizeof(float);
+        if (!restore) {
+            cp.data.resize((q+k+v+s)*gdp_states.size()+h);
+            cp.draft_pos = mtp.pos;
+        }
+        unsigned char* host = cp.data.data();
+        auto copy = [&](void* device, size_t bytes) {
+            auto rc = restore ? cudaMemcpyAsync(device,host,bytes,cudaMemcpyHostToDevice,gpu.stream)
+                              : cudaMemcpyAsync(host,device,bytes,cudaMemcpyDeviceToHost,gpu.stream);
+            host += bytes;
+            return rc;
+        };
+        for (auto& state : gdp_states) {
+            NC_CUDA_CHECK(copy(state.q_conv,q));
+            NC_CUDA_CHECK(copy(state.k_conv,k));
+            NC_CUDA_CHECK(copy(state.v_conv,v));
+            NC_CUDA_CHECK(copy(state.ssm,s));
+        }
+        NC_CUDA_CHECK(copy(gpu.d_saved_last_h,h));
+        NC_CUDA_CHECK(cudaStreamSynchronize(gpu.stream));
+        if (restore) mtp.pos = cp.draft_pos;
+        return true;
+    }
     std::vector<DsaCache> dsa_caches;
     MtpWeights mtp;
 
@@ -1666,6 +1707,7 @@ struct NcEngine::Impl {
             if(++counts[e]==1 && m.expert_to_slot[e]<0)cold.push_back(e);
             if(m.expert_to_slot[e]<0)--stats.vram_expert_hits;
         }
+        stats.staged_bytes += cold.size()*eb.total();
         // Queue hottest misses first. Only displace a less frequent expert.
         std::vector<int> victims;
         if(cache_warm && m.adaptive){
@@ -2407,6 +2449,8 @@ void NcEngine::unload() {
     if(impl_->mtp.moe.registered)cudaHostUnregister(impl_->mtp.moe.host_arena.get());
     impl_->gpus.clear();
     impl_->blocks.clear();
+    impl_->checkpoints.clear();
+    impl_->live_prompt.clear();
     impl_->gdp_states.clear();
     impl_->dsa_caches.clear();
     impl_->mtp = MtpWeights{};
@@ -3398,6 +3442,8 @@ bool NcEngine::load_local(const NcEngineOpts& opts,int rank,std::string& err,con
 
 void NcEngine::reset_state() {
     cur_pos_ = 0;
+    impl_->checkpoints.clear();
+    impl_->live_prompt.clear();
     if(tp_){for(auto& e:tp_->ranks)e.reset_state();return;}
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
         const auto& bw = impl_->blocks[(size_t)b];
@@ -3416,6 +3462,44 @@ void NcEngine::reset_state() {
         cudaSetDevice(g.dev_id);
         cudaStreamSynchronize(g.stream);
     }
+}
+
+bool NcEngine::prefill_prompt(const std::vector<int>& ids, const std::vector<uint16_t>* images,
+                              bool cache, std::vector<float>* logits, int& next, int& reused,
+                              const std::function<void(int,int)>& progress, std::string& err) {
+    reused = 0;
+    if (ids.empty() || ids.size() > size_t(opts_.max_ctx)) { err = "invalid prompt length"; return false; }
+    // Image placeholders have no pixel identity. Invalidate rather than reuse
+    // a text checkpoint across an image, even when the token IDs match.
+    cache = cache && !images && !tp_ && impl_->gpus.size()==1 && !opts_.graphs && impl_->split_fast;
+    auto& saved = impl_->checkpoints;
+    if (cache && !saved.empty()) {
+        size_t common = 0;
+        // Leave at least one token to compute fresh next-token logits.
+        while (common+1<ids.size() && common<impl_->live_prompt.size() &&
+               ids[common]==impl_->live_prompt[common]) ++common;
+        while (!saved.empty() && size_t(saved.back().pos)>common) saved.pop_back();
+        if (!saved.empty()) {
+            if (!impl_->transfer_state(saved.back(),cfg_,true,err)) { reset_state(); return false; }
+            reused = cur_pos_ = saved.back().pos;
+            if (impl_->mtp.adapter.head.codes &&
+                !impl_->mtp.adapter.head.begin(ids.data(),int(ids.size()),impl_->gpus.front().stream,err)) {
+                reset_state(); return false;
+            }
+        }
+    }
+    if (!reused) reset_state();
+    if (cache) impl_->live_prompt = ids;
+    impl_->resumed = reused;
+    impl_->progress = progress;
+    impl_->caching = cache;
+    if (reused && progress) progress(reused,reused);
+    bool ok = forward_tokens(ids.data()+reused,int(ids.size())-reused,logits!=nullptr,logits,&next,err,images);
+    impl_->progress = {};
+    impl_->caching = false;
+    impl_->resumed = 0;
+    if (!ok) reset_state();
+    return ok;
 }
 
 bool NcEngine::forward_tokens(const int* token_ids, int T,
@@ -3669,8 +3753,8 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
 
         // If MTP is loaded and this is a multi-token prefill, populate MTP KV cache in ONE batched pass
         // including the boundary pair (token[done], prev_chunk_last_h) when done > 0!
-        if (!images && impl_->mtp.loaded && T > 1) {
-            if (done > 0 && impl_->mtp.pos < opts_.max_ctx) {
+        if (!images && impl_->mtp.loaded && (T > 1 || impl_->resumed)) {
+            if ((done > 0 || impl_->resumed) && impl_->mtp.pos < opts_.max_ctx) {
                 impl_->pipe_ids=pipe?prompt+done:nullptr;
                 impl_->run_mtp_step(gl, cfg_, token_ids[done], gl.d_saved_last_h,
                                     nullptr, opts_.shortcut_overlap, 0, stats_);
@@ -3730,6 +3814,18 @@ bool NcEngine::forward_tokens(const int* token_ids, int T,
         cur_pos_+=chunk;
         const auto* final_row=gl.d_final_h+size_t(chunk-1)*H;
         done += chunk;
+
+        if (impl_->caching && cur_pos_ >= 16 &&
+            (is_last_chunk || T-done <= opts_.max_chunk || cur_pos_/4096 != (cur_pos_-chunk)/4096 ||
+             (impl_->checkpoints.empty() && T < 4096))) {
+            auto& saved = impl_->checkpoints;
+            // Bound host memory. Keep the earliest anchor for conversation edits.
+            if (saved.size() == 6) saved.erase(saved.begin()+1);
+            saved.emplace_back();
+            saved.back().pos = cur_pos_;
+            if (!impl_->transfer_state(saved.back(),cfg_,false,err)) return false;
+        }
+        if (!is_last_chunk && impl_->progress) impl_->progress(cur_pos_,impl_->resumed);
 
         if (is_last_chunk) {
             if (do_dump) {

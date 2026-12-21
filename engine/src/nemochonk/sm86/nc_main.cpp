@@ -188,6 +188,7 @@ void print_usage() {
         "  --repeats N            Benchmark repeats (default: 1)\n"
         "  --serve                Run Strata engine line protocol (stdin/stdout)\n"
         "  --vision-native        Load Nano BF16 vision weights for Terminal image requests\n"
+        "  --prefix-cache         Reuse text prefixes in single GPU split-fast serve mode (graphs off)\n"
         "  --terminal-protocol    Emit Strata Terminal T, PP and DONE records with --serve\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
@@ -256,7 +257,7 @@ static bool encode_images(NcxVision& vision, const std::vector<std::string>& pat
     return true;
 }
 
-int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision* vision) {
+int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision* vision, bool cache) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
     std::printf("INFO engine=%s images=%d arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
@@ -306,7 +307,6 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision*
             }
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
 
-            eng.reset_state();
             eng.reset_stats();
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
@@ -319,9 +319,20 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision*
                 std::fflush(stdout);
                 continue;
             }
-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err,
-                                    paths.empty() ? nullptr : &embeddings)) {
+            int reused = 0;
+            auto last_pp = t0;
+            auto report = [&](int read, int hit) {
+                if (!terminal) return;
+                auto now = std::chrono::steady_clock::now();
+                if (read==hit) std::printf("RESUME %d\n",hit);
+                else if (now-last_pp < std::chrono::milliseconds(250)) return;
+                double sec = std::chrono::duration<double>(now-t0).count();
+                std::printf("PP %d %zu %.2f %.2f\n",read,ids.size(),sec*1000,(read-hit)/std::max(1e-9,sec));
+                std::fflush(stdout);
+                last_pp = now;
+            };
+            if (!eng.prefill_prompt(ids, paths.empty() ? nullptr : &embeddings, cache,
+                                    temp>0 ? &logits : nullptr, next_id, reused, report, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;
@@ -330,8 +341,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision*
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
             if (terminal)
+                std::fprintf(stderr,"[nc] prompt=%zu reused=%d read=%zu pp_ms=%.2f staged_GiB=%.2f\n",
+                             ids.size(),reused,ids.size()-reused,pp_ms,eng.stats().staged_bytes/1073741824.0);
+            if (terminal)
                 std::printf("PP %zu %zu %.2f %.2f\n", ids.size(), ids.size(), pp_ms,
-                            ids.size() * 1000.0 / std::max(0.001, pp_ms));
+                            (ids.size()-reused) * 1000.0 / std::max(0.001, pp_ms));
             else std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
             std::fflush(stdout);
 
@@ -392,7 +406,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal, NcxVision*
                     (unsigned long long)s.widths[3], (unsigned long long)s.widths[4], (unsigned long long)s.widths[5]);
             }
             if (terminal)
-                std::printf("DONE %d %zu %.2f %.2f %s\n", gen_cnt, ids.size(), pp_ms, tg_ms, eos ? "stop" : "length");
+                std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d\n", gen_cnt, ids.size(), pp_ms, tg_ms,
+                            eos ? "stop" : "length", (unsigned long long)eng.stats().mtp_accepted,
+                            (unsigned long long)eng.stats().mtp_drafted, reused);
             else std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
             std::fflush(stdout);
         }
@@ -415,6 +431,7 @@ int main(int argc, char** argv) {
     int top_k = 0;
     uint64_t seed = 42;
     bool do_info = false, do_bench = false, do_serve = false;
+    bool prefix_cache = false;
     bool terminal_protocol = false, native_vision = false, depth_set = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -473,6 +490,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab-file") opts.draft_vocab_file = nx();
         else if (a == "--dmtp5") opts.dmtp5_file = nx();
         else if (a == "--vision-native") native_vision = true;
+        else if (a == "--prefix-cache") prefix_cache = true;
         else if (a == "--terminal-protocol") terminal_protocol = true;
         else if (a == "--model") opts.model_dir = nx();
         else if (a == "--chat") chat_msg = nx();
@@ -586,7 +604,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (do_serve) return run_serve(eng, opts, terminal_protocol, native_vision ? &vision : nullptr);
+    if (do_serve) return run_serve(eng, opts, terminal_protocol, native_vision ? &vision : nullptr, prefix_cache);
 
     if (do_bench) {
         auto pp_lens = parse_csv_ints(pp_csv);
