@@ -208,6 +208,10 @@ class LaunchSettings:
     created: str | None = None
 
     @property
+    def native_nano(self) -> bool:
+        return self.family == "nemochonk" and self.model == "native-sm86"
+
+    @property
     def is_tuned(self) -> bool:
         """Tuning was done for this preset: it saved faster settings (tuned_preset), or it measured that the standard settings are already the
         fastest (only tuned_at is set). Either way the next start must not tune again."""

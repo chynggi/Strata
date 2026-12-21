@@ -2758,6 +2758,9 @@ class Runner:
     def check_own_files(self) -> None:
         """The person's own model files, looked at once: a path that is not there or holds no model is said in plain words first, and the
         files are matched to the catalog model (resolve_own_files). Nothing else is done with a path that was already checked."""
+        if self.s.native_nano:
+            self.native_nano_config()
+            return
         if S.is_hy4_gguf(self.s) and not self.s.model_path:
             path = self.catalog.installed_config("hy4-flash-q4_k_m")
             if path:
@@ -4136,8 +4139,49 @@ class Runner:
             pass
         return out
 
+    def native_nano_config(self) -> dict:
+        """Use an explicitly selected standalone engine with local Nano safetensors."""
+        s = self.s
+        if not s.engine_path or not s.model_path:
+            raise LaunchError("Native Nano needs --engine-path and --model-path.", code=2)
+        exe, model = Path(s.engine_path).resolve(), Path(s.model_path).resolve()
+        tokenizer = exe.parent / "tokenizer"
+        for path in (exe, tokenizer / "vocab.json", tokenizer / "chat_template.jinja",
+                     model / "params.json", model / "tekken.json", model / "consolidated.safetensors.index.json"):
+            if not path.is_file():
+                raise LaunchError(f"Missing native Nano file: {path}", code=2)
+        if s.parallel not in (None, 1) or s.vision not in (None, "off") or len(s.gpus or [0]) != 1:
+            raise LaunchError("Native Nano supports one GPU, one request and text only in this preset.", code=2)
+        ctx = s.context or 8704
+        if not 1 <= ctx <= 1048576:
+            raise LaunchError("Native Nano context must be between 1 and 1048576.", code=2)
+        args = ["--terminal-protocol", "--model", str(model), "--ctx", str(ctx), "--gpus", "1",
+                "--gpu-ids", str((s.gpus or [0])[0])]
+        changes, env = S.as_argv_changes(s.extra, frozenset())
+        reserved = set(args) | {"--serve", "--chat", "--bench", "--info", "--version", "--help"}
+        for key, value in changes.items():
+            if key in reserved:
+                raise LaunchError(f"Reserved native Nano argument: {key}", code=2)
+            if key in ("--expert-profile", "--cvec") and value is not None and not Path(str(value)).is_file():
+                raise LaunchError(f"Missing file for {key}: {value}", code=2)
+            if value is not None:
+                args.append(key)
+                if value is not True:
+                    args.append(str(value))
+        cfg = dict(arch="nemochonk", backend="cuda", exe=str(exe), tokenizer=str(tokenizer),
+                   model_name=model.name, args=args, host=acc.host_for(s.access, s.listen),
+                   port=int(s.port), parallel=1, open_browser=False, reasoning_effort=s.effort or "low",
+                   env={k: v for k, v in env.items() if v is not None})
+        if s.api_key or s.no_key:
+            cfg["api_key"] = s.api_key or "none"
+        return cfg
+
     def plan(self) -> dict:
         s = self.s
+        if s.native_nano:
+            cfg = self.native_nano_config()
+            return {"model": {"title": cfg["model_name"]}, "download": {"gb": 0, "text": "local files"},
+                    "context": s.context, "parallel": 1, "engine": cfg["exe"], "args": cfg["args"]}
         self.keep_saved_off()                                # the plan names the drafter the start will run
         self.keep_saved_word()
         self.check_own_files()
@@ -4454,22 +4498,31 @@ class Runner:
                 if reused is not None:
                     return reused
                 self.say_last_run()                          # 0217 item 7: what happened to the last run is on the screen, not only in the server log
-            self.ensure_engine()
-            self.check_cancel()
-            if start:
-                self.stop_before_setup()
+            if self.s.native_nano:
+                self.check_saved_state_readable()
+                cfg = launch_dir() / f"{self.name}.json"
+                native = self.native_nano_config()
+                native["log"] = str(cfg.with_suffix(".engine.log"))
+                refuse_other_models_launch(_read_json(cfg) or {}, native, cfg)
+                write_private(cfg, native)
+                self.config_path = cfg
+            else:
+                self.ensure_engine()
                 self.check_cancel()
-            base = self.ensure_model()
-            self.check_cancel()
-            self.move_saved_tier(base)                       # #10016: a saved Qwen4 config that still names strata-q4-lite (no package holds it since 0.2.34) moves before anything reads it
-            self.check_cancel()
-            self.ensure_drafter(base)
-            base = self.fetch_missing_drafter(base)
-            self.say_mtp_offline(base)
-            self.check_cancel()
-            self.check_saved_state_readable()
-            self.emit("config", "Writing this launch's settings…")
-            cfg = self.build_config(base)
+                if start:
+                    self.stop_before_setup()
+                    self.check_cancel()
+                base = self.ensure_model()
+                self.check_cancel()
+                self.move_saved_tier(base)                       # #10016: a saved Qwen4 config that still names strata-q4-lite (no package holds it since 0.2.34) moves before anything reads it
+                self.check_cancel()
+                self.ensure_drafter(base)
+                base = self.fetch_missing_drafter(base)
+                self.say_mtp_offline(base)
+                self.check_cancel()
+                self.check_saved_state_readable()
+                self.emit("config", "Writing this launch's settings…")
+                cfg = self.build_config(base)
             self.announce_key_written()
             self.ensure_profile(cfg)
             self.emit("config", "Settings are saved.", 100)

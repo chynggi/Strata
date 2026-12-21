@@ -144,3 +144,30 @@ CUDA_VISIBLE_DEVICES=0 "$build/nc_unit_test" --split-live "$WEIGHTS" "$HOT"
 The optional checkpoint tests exercise two prefill and decode transitions,
 compare fixed and borrowed slots, compare conventional and mapped routes with
 the same staged warmup, and check asynchronous admission with real weights.
+
+## Strata Terminal on Windows
+
+Use the Terminal and SM86 binary from this fork together. Put the converted
+Tekken tokenizer and chat template in a `tokenizer` folder beside the executable.
+The preset uses the native safetensors directory. It runs one text request at
+a time. The engine chooses expert slots after allocating the context.
+
+With `$Engine`, `$Weights` and `$Hot` set to the executable, checkpoint directory
+and routing profile above, save the preset once. This example assumes a single
+48 GiB SM86 card, 24 CPU threads and the NCV1 file in the checkpoint directory.
+
+```powershell
+strata launch --family nemochonk --model native-sm86 --engine-path "$Engine" --model-path "$Weights" `
+  --context 1m --gpu 0 --parallel 1 --vision off --access lan --port 13121 --new-key `
+  --set placement=split --set split-fast=on --set stable=on --set dense-quant=q6all `
+  --set tp-wy=1 --set tp-mx-q8=0 --set chunk=256 --set stage-min=128 --set stage-batch=4 `
+  --set cpu-q8=on --set cpu-threads=24 --set route-packet=on --set split-early-cpu=on `
+  --set mtp=1 --set mtp-depth=3 --set mtp-floor=0.65 --set vram-reserve-gb=2.0 `
+  --set "expert-profile=$Hot" --set cache-warm=64 --set cache-budget=16 `
+  --set "cvec=$Weights\mistral5-nano-cvec-uncensored.ncb" --set cvec-scale=0.7 `
+  --save-preset mistral5-1m --yes --no-tui
+```
+
+Use `strata launch --preset mistral5-1m --yes --no-tui` for later starts.
+Use `strata launch --show-key --preset mistral5-1m` to see the key and
+`strata launch --stop --preset mistral5-1m` to stop the server.

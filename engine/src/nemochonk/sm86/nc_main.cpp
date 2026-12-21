@@ -184,6 +184,7 @@ void print_usage() {
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
         "  --repeats N            Benchmark repeats (default: 1)\n"
         "  --serve                Run Strata engine line protocol (stdin/stdout)\n"
+        "  --terminal-protocol    Emit Strata Terminal T, PP and DONE records with --serve\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
 }
@@ -234,13 +235,13 @@ int run_info(const std::string& model_dir) {
     return 0;
 }
 
-int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+int run_serve(NcEngine& eng, const NcEngineOpts& opts, bool terminal) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
-    std::printf("READY %d 2\n", opts.max_ctx);
+    std::printf(terminal ? "READY %d\n" : "READY %d 2\n", opts.max_ctx);
     std::fflush(stdout);
 
     std::string line;
@@ -265,6 +266,12 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 else tok_csv = tok;
             }
             auto ids = parse_csv_ints(tok_csv);
+            if (terminal && (ids.size() >= size_t(opts.max_ctx) || max_new < 0 ||
+                             size_t(max_new) > size_t(opts.max_ctx) - ids.size())) {
+                std::puts("ERR prompt_exceeds_ctx");
+                std::fflush(stdout);
+                continue;
+            }
             if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
 
             eng.reset_state();
@@ -282,20 +289,28 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             auto t1 = std::chrono::steady_clock::now();
             double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
+            if (terminal)
+                std::printf("PP %zu %zu %.2f %.2f\n", ids.size(), ids.size(), pp_ms,
+                            ids.size() * 1000.0 / std::max(0.001, pp_ms));
+            else std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
             std::fflush(stdout);
 
             int gen_cnt = 0;
+            bool eos = false, failed = false;
+            auto emit = [&](int id) {
+                std::printf(terminal ? "T %d\n" : "TOK %d\n", id);
+                std::fflush(stdout);
+                ++gen_cnt;
+                eos = id == TekkenTokenizer::ID_EOS;
+                return eos || gen_cnt >= max_new;
+            };
             auto tg0 = std::chrono::steady_clock::now();
             while (gen_cnt < max_new) {
-                std::printf("TOK %d\n", next_id);
-                std::fflush(stdout);
-                gen_cnt++;
-                if (next_id == TekkenTokenizer::ID_EOS) break;
-                if (gen_cnt >= max_new) break;
+                if (emit(next_id)) break;
                 if (opts.load_mtp && temp <= 0.0f) {
                     std::vector<int> step_toks;
                     if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
+                        failed = true;
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         break;
@@ -304,10 +319,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     for (size_t si = 0; si < step_toks.size(); ++si) {
                         int tid = step_toks[si];
                         if (si + 1 < step_toks.size()) {
-                            std::printf("TOK %d\n", tid);
-                            std::fflush(stdout);
-                            gen_cnt++;
-                            if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
+                            if (emit(tid)) { stop = true; break; }
                         } else {
                             next_id = tid;
                         }
@@ -316,6 +328,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 } else {
                     if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
                                             temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+                        failed = true;
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         break;
@@ -325,7 +338,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
             auto tg1 = std::chrono::steady_clock::now();
             double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
-            std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+            if (terminal && failed) continue;
+            if (terminal)
+                std::printf("DONE %d %zu %.2f %.2f %s\n", gen_cnt, ids.size(), pp_ms, tg_ms, eos ? "stop" : "length");
+            else std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
             std::fflush(stdout);
         }
     }
@@ -347,6 +363,7 @@ int main(int argc, char** argv) {
     int top_k = 0;
     uint64_t seed = 42;
     bool do_info = false, do_bench = false, do_serve = false;
+    bool terminal_protocol = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -401,6 +418,7 @@ int main(int argc, char** argv) {
         else if (a == "--graphs") opts.graphs = opts.stable = true;
         else if (a == "--bench") do_bench = true;
         else if (a == "--serve") do_serve = true;
+        else if (a == "--terminal-protocol") terminal_protocol = true;
         else if (a == "--model") opts.model_dir = nx();
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
@@ -495,7 +513,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (do_serve) return run_serve(eng, opts);
+    if (do_serve) return run_serve(eng, opts, terminal_protocol);
 
     if (do_bench) {
         auto pp_lens = parse_csv_ints(pp_csv);

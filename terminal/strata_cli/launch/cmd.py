@@ -136,7 +136,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--dsv41-package", metavar="FILE", help=argparse.SUPPRESS)        # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--model-path", metavar="PATH", help="use model files you already have: a folder of shards, or one .gguf or .strata file (your own fine-tune, merge or quantization of a model Strata runs)")
     g.add_argument("--custom-label", metavar="NAME", help="with --model-path: the name your own build is listed under (default: the file's own name). It gets a run config of its own; the official build is never replaced and your files are never copied or deleted")
-    g.add_argument("--engine-path", metavar="FILE", help="hy4-flash: locally built Strata engine (default: build-local-h20/strata or build/strata)")
+    g.add_argument("--engine-path", metavar="FILE", help="locally built engine for hy4-flash or NemoChonk native-sm86")
     g.add_argument("--pack-path", metavar="DIR", help="hy4-flash: prepared pack (default: pack beside the GGUF); missing packs are prepared locally")
     g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
     g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
@@ -358,7 +358,10 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if found is not None:
             custom.use_installed(s, found)
         else:
-            s.family, s.model = catalog.resolve(a.model, a.family)
+            if a.family == "nemochonk" and a.model == "native-sm86":
+                s.family, s.model = a.family, a.model
+            else:
+                s.family, s.model = catalog.resolve(a.model, a.family)
             s.custom_id = s.custom_label = None
             if not a.model_path:
                 s.model_path = None
@@ -531,6 +534,14 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices: list[S.Notice] = []
     comp = catalog.computer()
     hw = comp.raw
+    if s.native_nano:
+        from strata_cli.launch import access
+        s.context = s.context or 8704
+        s.parallel = s.parallel or 1
+        s.vision = s.vision or "off"
+        if s.access != "local" and not s.api_key and not s.no_key:
+            s.api_key = access.kept_key(s.name) or access.new_key()
+        return s, S.check_access(s) + gpu_notices(s, comp)
     if S.is_hy4_gguf(s):
         from strata_control import hy4_flash
         asked_context = s.context

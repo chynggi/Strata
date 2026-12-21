@@ -302,6 +302,33 @@ class Advanced(unittest.TestCase):
 
 
 class RunConfig(unittest.TestCase):
+    def test_native_nano_preset(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tokenizer").mkdir()
+            for name in ("strata-nemochonk.exe", "tokenizer/vocab.json", "tokenizer/chat_template.jinja",
+                         "params.json", "tekken.json", "consolidated.safetensors.index.json", "vector.ncb"):
+                (root / name).touch()
+            s = S.LaunchSettings(family="nemochonk", model="native-sm86", model_path=tmp,
+                                 engine_path=str(root / "strata-nemochonk.exe"), context=1048576,
+                                 access="lan", port=13121, api_key="test", parallel=1,
+                                 extra={"--split-fast": "on", "--cvec": str(root / "vector.ncb"), "--cvec-scale": "0.7"})
+            runner = Runner(s, catalog=catalog(HW_24, root=root))
+            cfg = runner.native_nano_config()
+            self.assertEqual((cfg["host"], cfg["port"], cfg["parallel"]), ("0.0.0.0", 13121, 1))
+            self.assertNotIn("api_key", runner.plan())
+            self.assertIn("--terminal-protocol", cfg["args"])
+            for flag, value in (("--ctx", "1048576"), ("--cvec-scale", "0.7")):
+                self.assertEqual(cfg["args"][cfg["args"].index(flag) + 1], value)
+            s.parallel = 2
+            with self.assertRaises(LaunchError):
+                runner.check_own_files()
+            s.parallel = 1
+            (root / "vector.ncb").unlink()
+            with self.assertRaises(LaunchError):
+                runner.check_own_files()
+
     BASE = {"exe": "component:strata-engine", "args": ["--native", "x.gguf", "--max-context", "32768", "--kv", "int8", "--prefill", "auto"],
             "port": 8095, "model_name": "m", "env": {}}
 
