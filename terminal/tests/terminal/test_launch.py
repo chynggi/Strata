@@ -327,7 +327,7 @@ class RunConfig(unittest.TestCase):
             with self.assertRaises(LaunchError):
                 runner.check_own_files()
             (root / "DMTP5.strata").touch()
-            self.assertEqual(runner.native_nano_config()["sampling"], {"temperature": 0.0})
+            self.assertNotIn("sampling", runner.native_nano_config())
             self.assertIn("--dmtp5", runner.plan()["args"])
             vocab = root / "draft32k.i32"
             s.extra["--draft-vocab-file"] = str(vocab)

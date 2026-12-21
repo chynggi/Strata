@@ -4174,9 +4174,6 @@ class Runner:
                    model_name=model.name, args=args, host=acc.host_for(s.access, s.listen),
                    port=int(s.port), parallel=1, open_browser=False, reasoning_effort=s.effort or "low",
                    env={k: v for k, v in env.items() if v is not None})
-        if "--dmtp5" in args:
-            # Keep the coding default. Native DMTP5 also verifies client sampling requests.
-            cfg["sampling"] = {"temperature": 0.0}
         if s.api_key or s.no_key:
             cfg["api_key"] = s.api_key or "none"
         return cfg

@@ -192,8 +192,8 @@ the existing depth and floor settings with the values below.
 ```
 
 The native engine uses the safetensors MTP block, four rank-64 LoRA adapters
-and slot positions from the companion pack. The coding preset defaults to
-temperature zero. Text requests can also set a positive temperature. The
+and slot positions from the companion pack. The preset inherits the model
+defaults (temperature 1.0, top_p 1.0, min_p 0.005). Requests can override them. The
 target samples each valid row with the request's sampling options. It emits
 the first mismatch or a bonus token after a full match. Image requests skip
 drafting. The log reports proposed and accepted tokens and counts verification
